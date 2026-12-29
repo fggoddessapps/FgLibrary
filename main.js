@@ -31,6 +31,7 @@ const DEFAULT_SETTINGS = {
   autoEnrichLinks: true,
   categories: DEFAULT_CATEGORIES,
   customCollections: [],
+  universes: [],
   gridCols: 6,
 };
 
@@ -290,6 +291,28 @@ function normalizeUniverseTitle(rawTitle) {
   s = s.replace(/\s+(?:Часть|Сезон|Part|Season|TV|ТВ)\s*\d+(?:\.\d+)?$/i, '');
   s = s.replace(/\s+(?:[2-9]|\d{2}|II|III|IV|V|VI|VII|VIII|IX|X)(?:\s*[.:—–\-]\s*.*)?$/i, '');
   return s.replace(/[\s.:—–\-]+$/, '').trim() || String(rawTitle || '').trim();
+}
+
+function splitUniverseEntries(universeName, libraryItems, savedEntries) {
+  const cleanName = String(universeName || '').trim();
+  const savedList = Array.isArray(savedEntries) ? savedEntries : [];
+  const savedSourceIds = new Set(savedList.map((e) => String(e?.sourceId || '').trim()).filter(Boolean));
+  const trackedByPath = new Map();
+  for (const it of (Array.isArray(libraryItems) ? libraryItems : [])) {
+    if (!it || !it.path) continue;
+    const matchByName = Boolean(cleanName && it.universe === cleanName);
+    const matchBySource = Boolean(it.sourceId && savedSourceIds.has(it.sourceId));
+    if (matchByName || matchBySource) {
+      trackedByPath.set(it.path, it);
+    }
+  }
+  const trackedItems = [...trackedByPath.values()];
+  const trackedSourceIds = new Set(trackedItems.map((i) => String(i.sourceId || '').trim()).filter(Boolean));
+  const unselectedEntries = savedList.filter((e) => {
+    const sid = String(e?.sourceId || '').trim();
+    return !sid || !trackedSourceIds.has(sid);
+  });
+  return { trackedItems, unselectedEntries };
 }
 
 function parseDateValue(val) {
@@ -2882,8 +2905,85 @@ class LibraryIndex {
     return this.items.find((i) => i.sourceId === clean) || null;
   }
 
+  getSavedUniverses() {
+    if (!Array.isArray(this.plugin.settings.universes)) this.plugin.settings.universes = [];
+    return this.plugin.settings.universes;
+  }
+
+  getSavedUniverse(name) {
+    const clean = String(name || '').trim();
+    if (!clean) return null;
+    return this.getSavedUniverses().find((u) => u && String(u.name || '').trim() === clean) || null;
+  }
+
+  async saveUniverseRecord({ name, coverUrl = '', entries = [] }) {
+    const clean = String(name || '').trim();
+    if (!clean) return null;
+    const list = this.getSavedUniverses();
+    const existing = list.find((u) => u && String(u.name || '').trim() === clean);
+    const normalizedEntries = (Array.isArray(entries) ? entries : []).map((e, idx) => ({
+      entryType: e.entryType || 'anime',
+      id: String(e.id || ''),
+      title: String(e.title || '').trim(),
+      year: e.year || null,
+      kind: String(e.kind || ''),
+      relation: String(e.relation || ''),
+      role: String(e.role || e.relation || ''),
+      order: e.order !== undefined ? e.order : (idx + 1),
+      coverUrl: String(e.coverUrl || ''),
+      url: String(e.url || ''),
+      source: String(e.source || 'shikimori'),
+      sourceId: String(e.sourceId || ''),
+    })).filter((e) => e.id && e.title);
+
+    if (existing) {
+      if (coverUrl && !existing.coverUrl) existing.coverUrl = coverUrl;
+      if (normalizedEntries.length) {
+        const byKey = new Map((existing.entries || []).map((x) => [`${x.entryType}:${x.id}`, x]));
+        for (const ne of normalizedEntries) {
+          byKey.set(`${ne.entryType}:${ne.id}`, { ...(byKey.get(`${ne.entryType}:${ne.id}`) || {}), ...ne });
+        }
+        existing.entries = [...byKey.values()];
+      }
+      await this.plugin.saveSettings();
+      return existing;
+    }
+
+    const record = {
+      name: clean,
+      coverUrl: String(coverUrl || normalizedEntries.find((e) => e.coverUrl && e.entryType === 'anime')?.coverUrl || normalizedEntries.find((e) => e.coverUrl)?.coverUrl || ''),
+      addedAt: new Date().toISOString(),
+      entries: normalizedEntries,
+    };
+    list.push(record);
+    await this.plugin.saveSettings();
+    return record;
+  }
+
+  async deleteUniverseRecord(name, clearFrontmatter = true) {
+    const clean = String(name || '').trim();
+    if (!clean) return;
+    this.plugin.settings.universes = this.getSavedUniverses().filter((u) => String(u?.name || '').trim() !== clean);
+    await this.plugin.saveSettings();
+    if (clearFrontmatter) {
+      const affected = this.items.filter((i) => i.universe === clean);
+      for (const it of affected) {
+        await this.app.fileManager.processFrontMatter(it.file, (fm) => {
+          delete fm['Вселенная'];
+          delete fm['Франшиза'];
+          delete fm['Связь'];
+          delete fm['Порядок'];
+        });
+      }
+      this.rebuildAll();
+    }
+  }
+
   getAllUniverses() {
     const set = new Set();
+    for (const u of this.getSavedUniverses()) {
+      if (u?.name) set.add(String(u.name).trim());
+    }
     for (const i of this.items) {
       if (i.universe) set.add(i.universe);
     }
@@ -2893,6 +2993,8 @@ class LibraryIndex {
   getUniverseItems(universeName) {
     const clean = String(universeName || '').trim();
     if (!clean) return [];
+    const saved = this.getSavedUniverse(clean);
+    const { trackedItems } = splitUniverseEntries(clean, this.items, saved?.entries || []);
     const catRank = (tv) => {
       if (tv === 'Anime') return 1;
       if (tv === 'Series') return 2;
@@ -2902,18 +3004,84 @@ class LibraryIndex {
       if (tv === 'Game') return 6;
       return 7;
     };
-    return this.items
-      .filter((i) => i.universe === clean)
-      .sort((a, b) => {
-        const cDiff = catRank(a.category?.typeValue) - catRank(b.category?.typeValue);
-        if (cDiff !== 0) return cDiff;
-        if (a.universeOrder !== null && b.universeOrder !== null && a.universeOrder !== b.universeOrder) {
-          return a.universeOrder - b.universeOrder;
-        }
-        const yDiff = (a.year || 9999) - (b.year || 9999);
-        if (yDiff !== 0) return yDiff;
-        return a.title.localeCompare(b.title, 'ru');
-      });
+    return trackedItems.sort((a, b) => {
+      const cDiff = catRank(a.category?.typeValue) - catRank(b.category?.typeValue);
+      if (cDiff !== 0) return cDiff;
+      if (a.universeOrder !== null && b.universeOrder !== null && a.universeOrder !== b.universeOrder) {
+        return a.universeOrder - b.universeOrder;
+      }
+      const yDiff = (a.year || 9999) - (b.year || 9999);
+      if (yDiff !== 0) return yDiff;
+      return a.title.localeCompare(b.title, 'ru');
+    });
+  }
+
+  resolveCategoryForUniverseEntry(entry) {
+    const cats = this.categories;
+    if (entry?.entryType === 'anime') return cats.find((c) => c.contentType === 'anime') || cats[0];
+    if (entry?.entryType === 'ranobe') return cats.find((c) => c.contentType === 'book') || cats.find((c) => c.contentType === 'comic') || cats[0];
+    return cats.find((c) => c.contentType === 'comic') || cats[0];
+  }
+
+  async addUniverseEntryToLibrary(universeName, entry, chosenStatus) {
+    const cleanName = String(universeName || '').trim();
+    const cat = this.resolveCategoryForUniverseEntry(entry);
+    const existing = this.findBySourceId(entry.sourceId);
+    if (existing) {
+      await this.setItemUniverse(existing, cleanName, entry.role || entry.relation || '', entry.order ?? null);
+      if (chosenStatus && chosenStatus !== existing.status) {
+        return this.updateStatus(existing, chosenStatus);
+      }
+      return this.getItem(existing.path) || existing;
+    }
+
+    let details = null;
+    try {
+      if (entry.source === 'shikimori') {
+        details = await MetadataProviders.fetchShikimoriDetails(entry.id, entry.entryType !== 'anime', {
+          skipAniList: false,
+          isRanobe: entry.entryType === 'ranobe',
+        });
+      } else if (entry.source === 'anilist') {
+        details = await MetadataProviders.fetchAniListDetails(entry.id, entry.entryType !== 'anime');
+      }
+    } catch (err) {
+      console.warn('fg-library: addUniverseEntryToLibrary fetch failed', entry, err);
+    }
+
+    const draft = {
+      title: entry.title,
+      aliases: [],
+      status: chosenStatus || pickDefaultStatus(cat.typeValue),
+      year: entry.year || '',
+      creators: [],
+      cast: [],
+      country: [],
+      platforms: [],
+      genres: [],
+      runtime: null,
+      totalProgress: null,
+      seasons: [],
+      ratings: {},
+      url: entry.url || '',
+      projectLinks: entry.url ? [entry.url] : [],
+      coverUrl: entry.coverUrl || '',
+      coverCandidates: entry.coverUrl ? [entry.coverUrl] : [],
+      gallery: [],
+      trailer: '',
+      source: entry.source || 'shikimori',
+      sourceId: entry.sourceId || '',
+      description: '',
+      ...(details || {}),
+      universe: cleanName,
+      universeRole: entry.role || entry.relation || '',
+      universeOrder: entry.order ?? null,
+    };
+    if (!draft.title) draft.title = entry.title;
+    if (!draft.coverUrl && draft.coverCandidates?.length) draft.coverUrl = draft.coverCandidates[0];
+    else if (!draft.coverUrl && entry.coverUrl) draft.coverUrl = entry.coverUrl;
+    draft.status = chosenStatus || pickDefaultStatus(cat.typeValue);
+    return this.createTitleNote(cat, draft);
   }
 
   async setItemUniverse(item, universeName, role = '', order = null) {
@@ -2943,6 +3111,11 @@ class LibraryIndex {
   async renameUniverse(oldName, newName) {
     const clean = String(newName || '').trim();
     if (!clean || clean === oldName) return;
+    const saved = this.getSavedUniverse(oldName);
+    if (saved) {
+      saved.name = clean;
+      await this.plugin.saveSettings();
+    }
     const affected = this.items.filter((i) => i.universe === oldName);
     for (const it of affected) {
       await this.app.fileManager.processFrontMatter(it.file, (fm) => {
@@ -4999,6 +5172,34 @@ class FgLibraryView extends ItemView {
     this.renderCatalogResults();
   }
 
+  getVisibleEmptyUniverses() {
+    if (!this.filters.groupUniverses || this.filters.viewMode !== 'grid') return [];
+    const f = this.filters;
+    const hasTrackedOnlyFilter = Boolean(
+      f.status || f.genre || f.yearFrom || f.yearTo ||
+      f.minRating || f.myRatingMode || f.collection || f.finishedYear
+    );
+    if (hasTrackedOnlyFilter) return [];
+    const q = f.query.trim().toLowerCase();
+    const out = [];
+    for (const u of this.index.getSavedUniverses()) {
+      const name = String(u?.name || '').trim();
+      if (!name) continue;
+      const entries = Array.isArray(u.entries) ? u.entries : [];
+      if (f.cat) {
+        const matchesCat = entries.some((e) => this.index.resolveCategoryForUniverseEntry(e)?.typeValue === f.cat);
+        if (!matchesCat) continue;
+      }
+      if (q) {
+        const hay = [name, ...entries.map((e) => e.title)].join(' ').toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      const { trackedItems } = splitUniverseEntries(name, this.currentFiltered, entries);
+      if (trackedItems.length === 0) out.push(u);
+    }
+    return out;
+  }
+
   renderCatalogResults() {
     if (!this.catalogMetaEl || !this.catalogResultsEl) return;
     if (this.observer) {
@@ -5007,9 +5208,11 @@ class FgLibraryView extends ItemView {
     }
 
     this.currentFiltered = this.getFilteredItems();
+    const emptyUniverses = this.getVisibleEmptyUniverses();
 
     this.catalogMetaEl.innerHTML = '';
-    el(this.catalogMetaEl, 'span', '', `Найдено: ${this.currentFiltered.length}`);
+    const foundTotal = this.currentFiltered.length + emptyUniverses.length;
+    el(this.catalogMetaEl, 'span', '', `Найдено: ${foundTotal}`);
 
     const hasActiveFilter = Boolean(
       this.filters.status || this.filters.genre || this.filters.yearFrom || this.filters.yearTo ||
@@ -5021,7 +5224,7 @@ class FgLibraryView extends ItemView {
       reset.addEventListener('click', () => this.openCatalogWith({ cat: this.filters.cat, status: '' }));
     }
 
-    const hasAnyUniverse = this.index.items.some((i) => i.universe);
+    const hasAnyUniverse = this.index.items.some((i) => i.universe) || this.index.getSavedUniverses().length > 0;
     if (hasAnyUniverse && this.filters.viewMode === 'grid') {
       const uniToggle = el(this.catalogMetaEl, 'button', `fgl-btn fgl-uni-toggle ${this.filters.groupUniverses ? 'is-active' : ''}`);
       uniToggle.type = 'button';
@@ -5056,46 +5259,73 @@ class FgLibraryView extends ItemView {
     });
 
     this.catalogResultsEl.innerHTML = '';
-    if (!this.currentFiltered.length) {
+    if (!this.currentFiltered.length && !emptyUniverses.length) {
       el(this.catalogResultsEl, 'div', 'fgl-empty', 'По выбранным фильтрам ничего не найдено.');
       return;
     }
 
     if (this.filters.viewMode === 'table') this.renderCatalogTable(this.catalogResultsEl);
-    else this.renderCatalogGrid(this.catalogResultsEl);
+    else this.renderCatalogGrid(this.catalogResultsEl, emptyUniverses);
   }
 
-  renderCatalogGrid(container = this.mainEl) {
+  renderCatalogGrid(container = this.mainEl, emptyUniverses = []) {
     const isWide = this.filters.cat === 'Material';
     const grid = el(container, 'div', `fgl-grid ${isWide ? 'is-wide' : ''}`);
 
     const displayEntries = [];
     if (this.filters.groupUniverses) {
+      const savedByName = new Map();
+      const sourceIdToUniverse = new Map();
+      for (const u of this.index.getSavedUniverses()) {
+        const uname = String(u?.name || '').trim();
+        if (!uname) continue;
+        savedByName.set(uname, u);
+        for (const e of (Array.isArray(u.entries) ? u.entries : [])) {
+          if (e?.sourceId) sourceIdToUniverse.set(String(e.sourceId).trim(), uname);
+        }
+      }
       const totalByUniverse = new Map();
       for (const it of this.index.items) {
-        if (it.universe) totalByUniverse.set(it.universe, (totalByUniverse.get(it.universe) || 0) + 1);
+        const uName = it.universe || (it.sourceId ? sourceIdToUniverse.get(it.sourceId) : '');
+        if (uName) totalByUniverse.set(uName, (totalByUniverse.get(uName) || 0) + 1);
       }
+
+      const resolveUniverseForItem = (it) => {
+        if (it.universe && (savedByName.has(it.universe) || (totalByUniverse.get(it.universe) || 0) >= 2)) {
+          return it.universe;
+        }
+        const bySrc = it.sourceId ? sourceIdToUniverse.get(it.sourceId) : '';
+        if (bySrc && savedByName.has(bySrc)) return bySrc;
+        return '';
+      };
+
       const seenUniverses = new Set();
       const matchedByUniverse = new Map();
       for (const it of this.currentFiltered) {
-        if (it.universe && (totalByUniverse.get(it.universe) || 0) >= 2) {
-          if (!matchedByUniverse.has(it.universe)) matchedByUniverse.set(it.universe, []);
-          matchedByUniverse.get(it.universe).push(it);
+        const uName = resolveUniverseForItem(it);
+        if (uName) {
+          if (!matchedByUniverse.has(uName)) matchedByUniverse.set(uName, []);
+          matchedByUniverse.get(uName).push(it);
         }
       }
+
       for (const item of this.currentFiltered) {
-        if (item.universe && (totalByUniverse.get(item.universe) || 0) >= 2) {
-          if (seenUniverses.has(item.universe)) continue;
-          seenUniverses.add(item.universe);
-          const allItems = this.index.getUniverseItems(item.universe);
-          const matchedItems = matchedByUniverse.get(item.universe) || [item];
+        const uName = resolveUniverseForItem(item);
+        if (uName) {
+          if (seenUniverses.has(uName)) continue;
+          seenUniverses.add(uName);
+          const savedRecord = savedByName.get(uName) || null;
+          const allItems = this.index.getUniverseItems(uName);
+          const matchedItems = matchedByUniverse.get(uName) || [item];
           const leadItem = allItems.find((x) => x.coverUrl && x.category?.typeValue === 'Anime')
             || allItems.find((x) => x.coverUrl)
             || matchedItems[0]
-            || allItems[0];
+            || allItems[0]
+            || null;
           displayEntries.push({
             kind: 'universe',
-            universe: item.universe,
+            universe: uName,
+            savedRecord,
             matchedItems,
             allItems,
             leadItem,
@@ -5103,6 +5333,21 @@ class FgLibraryView extends ItemView {
         } else {
           displayEntries.push({ kind: 'item', item });
         }
+      }
+
+      // Include saved universes that currently have 0 tracked notes in the library
+      for (const u of emptyUniverses) {
+        const uName = String(u?.name || '').trim();
+        if (!uName || seenUniverses.has(uName)) continue;
+        seenUniverses.add(uName);
+        displayEntries.push({
+          kind: 'universe',
+          universe: uName,
+          savedRecord: u,
+          matchedItems: [],
+          allItems: this.index.getUniverseItems(uName),
+          leadItem: null,
+        });
       }
     } else {
       for (const item of this.currentFiltered) displayEntries.push({ kind: 'item', item });
@@ -5125,27 +5370,39 @@ class FgLibraryView extends ItemView {
   }
 
   renderUniverseCard(parent, entry) {
-    const { universe, allItems, matchedItems, leadItem } = entry;
+    const { universe, savedRecord, allItems, leadItem } = entry;
     const card = el(parent, 'div', 'fgl-card is-universe');
     card.addEventListener('click', () => this.openUniverseModal(universe));
 
     const poster = el(card, 'div', 'fgl-card-poster');
-    if (leadItem) renderCoverBox(poster, leadItem);
+    if (leadItem) {
+      renderCoverBox(poster, leadItem);
+    } else if (savedRecord?.coverUrl) {
+      const img = el(poster, 'img');
+      img.src = savedRecord.coverUrl;
+      img.alt = universe;
+      img.loading = 'lazy';
+      img.addEventListener('error', () => {
+        img.remove();
+        el(poster, 'div', 'fgl-cover-fallback', universe.slice(0, 2).toUpperCase());
+      });
+    } else {
+      el(poster, 'div', 'fgl-cover-fallback', universe.slice(0, 2).toUpperCase());
+    }
 
-    const totalCount = allItems.length;
-    const doneCount = allItems.filter((i) => i.statusGroup === 'completed').length;
-    const activeCount = allItems.filter((i) => i.statusGroup === 'active').length;
-    const hasFav = allItems.some((i) => i.favorite);
-    const ratings = allItems.map((i) => i.myRating ?? i.externalRating).filter((v) => typeof v === 'number' && v > 0);
+    const { trackedItems, unselectedEntries } = splitUniverseEntries(universe, allItems, savedRecord?.entries || []);
+    const trackedCount = trackedItems.length;
+    const totalInUniverse = trackedCount + unselectedEntries.length;
+    const doneCount = trackedItems.filter((i) => i.statusGroup === 'completed').length;
+    const activeCount = trackedItems.filter((i) => i.statusGroup === 'active').length;
+    const hasFav = trackedItems.some((i) => i.favorite);
+    const ratings = trackedItems.map((i) => i.myRating ?? i.externalRating).filter((v) => typeof v === 'number' && v > 0);
     const avgRating = ratings.length ? (Math.round((ratings.reduce((a, b) => a + b, 0) / ratings.length) * 10) / 10) : null;
 
     const top = el(poster, 'div', 'fgl-card-top-badges');
     const countBadge = el(top, 'div', 'fgl-uni-count-badge');
     iconSpan(countBadge, 'layers');
-    const countText = matchedItems && matchedItems.length < totalCount
-      ? `${matchedItems.length}/${totalCount}`
-      : `${totalCount}`;
-    el(countBadge, 'span', '', countText);
+    el(countBadge, 'span', '', savedRecord ? `${trackedCount}/${totalInUniverse}` : `${totalInUniverse}`);
 
     if (avgRating !== null || hasFav) {
       const topRight = el(top, 'div', 'fgl-card-top-right');
@@ -5154,19 +5411,24 @@ class FgLibraryView extends ItemView {
     }
 
     const bottom = el(poster, 'div', 'fgl-card-bottom-bar');
-    if (doneCount === totalCount && totalCount > 0) {
+    if (trackedCount === 0) {
+      el(bottom, 'span', 'fgl-status-chip is-planned', 'Вселенная');
+      el(bottom, 'span', 'fgl-prog-chip', `0/${totalInUniverse}`);
+    } else if (doneCount === totalInUniverse && totalInUniverse > 0) {
       el(bottom, 'span', 'fgl-status-chip is-completed', 'Завершено');
+      el(bottom, 'span', 'fgl-prog-chip', `${doneCount}/${totalInUniverse}`);
     } else if (activeCount > 0) {
       el(bottom, 'span', 'fgl-status-chip is-active', 'Смотрю');
+      el(bottom, 'span', 'fgl-prog-chip', `${doneCount}/${trackedCount}`);
     } else {
       el(bottom, 'span', 'fgl-status-chip is-planned', 'Вселенная');
+      el(bottom, 'span', 'fgl-prog-chip', `${doneCount}/${trackedCount}`);
     }
-    el(bottom, 'span', 'fgl-prog-chip', `${doneCount}/${totalCount}`);
 
-    if (totalCount > 0 && doneCount > 0 && doneCount < totalCount) {
+    if (trackedCount > 0 && doneCount > 0 && doneCount < totalInUniverse) {
       const strip = el(poster, 'div', 'fgl-poster-prog');
       const fill = el(strip, 'div', 'fgl-poster-prog-fill');
-      fill.style.width = `${Math.round((doneCount / totalCount) * 100)}%`;
+      fill.style.width = `${Math.round((doneCount / totalInUniverse) * 100)}%`;
     }
 
     el(card, 'div', 'fgl-card-title', universe);
@@ -5178,7 +5440,6 @@ class FgLibraryView extends ItemView {
     if (!cleanName) return;
     this.closeOverlay();
 
-    let activeCatFilter = '';
     const overlay = el(this.rootEl, 'div', 'fgl-overlay');
     this.overlayEl = overlay;
     overlay.addEventListener('click', (e) => {
@@ -5190,10 +5451,19 @@ class FgLibraryView extends ItemView {
 
     const modal = el(overlay, 'div', 'fgl-detail fgl-universe-modal');
 
+    const catOrder = ['Anime', 'Series', 'Movie', 'Comic', 'Book', 'Game', 'Material'];
+    const catRank = (tv) => {
+      const idx = catOrder.indexOf(tv);
+      return idx >= 0 ? idx : 99;
+    };
+
     const renderContent = () => {
       modal.innerHTML = '';
-      const allItems = this.index.getUniverseItems(cleanName);
-      if (!allItems.length) {
+      const savedRecord = this.index.getSavedUniverse(cleanName);
+      const savedEntries = Array.isArray(savedRecord?.entries) ? savedRecord.entries : [];
+      const { trackedItems, unselectedEntries } = splitUniverseEntries(cleanName, this.index.items, savedEntries);
+
+      if (!savedRecord && !trackedItems.length) {
         this.closeOverlay();
         this.renderMain(true);
         return;
@@ -5206,18 +5476,25 @@ class FgLibraryView extends ItemView {
         this.renderMain(true);
       });
 
-      const leadItem = allItems.find((x) => x.coverUrl && x.category?.typeValue === 'Anime')
-        || allItems.find((x) => x.coverUrl)
-        || allItems[0];
-      const doneCount = allItems.filter((i) => i.statusGroup === 'completed').length;
-      const myRatings = allItems.map((i) => i.myRating).filter((v) => v !== null);
-      const extRatings = allItems.map((i) => i.externalRating).filter((v) => v !== null);
+      const leadItem = trackedItems.find((x) => x.coverUrl && x.category?.typeValue === 'Anime')
+        || trackedItems.find((x) => x.coverUrl)
+        || trackedItems[0]
+        || null;
+      const fallbackCover = savedRecord?.coverUrl
+        || savedEntries.find((e) => e.coverUrl && e.entryType === 'anime')?.coverUrl
+        || savedEntries.find((e) => e.coverUrl)?.coverUrl
+        || '';
+
+      const totalParts = trackedItems.length + unselectedEntries.length;
+      const doneCount = trackedItems.filter((i) => i.statusGroup === 'completed').length;
+      const myRatings = trackedItems.map((i) => i.myRating).filter((v) => v !== null);
+      const extRatings = trackedItems.map((i) => i.externalRating).filter((v) => v !== null);
       const avgMy = myRatings.length ? (Math.round((myRatings.reduce((a, b) => a + b, 0) / myRatings.length) * 10) / 10) : null;
       const avgExt = extRatings.length ? (Math.round((extRatings.reduce((a, b) => a + b, 0) / extRatings.length) * 10) / 10) : null;
 
       // Header hero
       const hero = el(modal, 'div', 'fgl-detail-hero fgl-uni-hero');
-      const bgSrc = leadItem.gallery?.[0] || leadItem.coverUrl;
+      const bgSrc = leadItem?.gallery?.[0] || leadItem?.coverUrl || fallbackCover;
       if (bgSrc) {
         const bg = el(hero, 'img', 'fgl-detail-backdrop');
         bg.src = bgSrc;
@@ -5228,13 +5505,25 @@ class FgLibraryView extends ItemView {
 
       const inner = el(hero, 'div', 'fgl-detail-hero-inner');
       const posterWrap = el(inner, 'div', 'fgl-detail-poster fgl-uni-poster');
-      renderCoverBox(posterWrap, leadItem);
+      if (leadItem) {
+        renderCoverBox(posterWrap, leadItem);
+      } else if (fallbackCover) {
+        const pImg = el(posterWrap, 'img');
+        pImg.src = fallbackCover;
+        pImg.alt = cleanName;
+        pImg.addEventListener('error', () => {
+          pImg.remove();
+          el(posterWrap, 'div', 'fgl-cover-fallback', cleanName.slice(0, 2).toUpperCase());
+        });
+      } else {
+        el(posterWrap, 'div', 'fgl-cover-fallback', cleanName.slice(0, 2).toUpperCase());
+      }
 
       const head = el(inner, 'div', 'fgl-detail-head');
       const kicker = el(head, 'div', 'fgl-detail-kicker');
       el(kicker, 'span', 'fgl-detail-cat', 'Вселенная');
-      el(kicker, 'span', '', `${allItems.length} ${pluralRu(allItems.length, 'часть', 'части', 'частей')}`);
-      el(kicker, 'span', '', `· ${doneCount} завершено`);
+      el(kicker, 'span', '', `В библиотеке: ${trackedItems.length} из ${totalParts}`);
+      if (doneCount > 0) el(kicker, 'span', '', `· Завершено: ${doneCount}`);
 
       const titleRow = el(head, 'div', 'fgl-uni-title-row');
       el(titleRow, 'h1', 'fgl-detail-title', cleanName);
@@ -5251,6 +5540,17 @@ class FgLibraryView extends ItemView {
           this.openUniverseModal(nn);
         });
       });
+      const delUniBtn = el(titleRow, 'button', 'fgl-btn is-danger fgl-uni-rename-btn');
+      delUniBtn.type = 'button';
+      delUniBtn.title = 'Удалить карточку вселенной (заметки в библиотеке останутся)';
+      setIcon(delUniBtn, 'trash-2');
+      delUniBtn.addEventListener('click', async () => {
+        if (!confirm(`Удалить карточку вселенной «${cleanName}»? Добавленные заметки в библиотеке НЕ удалятся.`)) return;
+        await this.index.deleteUniverseRecord(cleanName, true);
+        this.closeOverlay();
+        this.renderMain(true);
+        new Notice(`Вселенная «${cleanName}» удалена.`);
+      });
 
       const statsRow = el(head, 'div', 'fgl-detail-ratings');
       if (avgMy !== null) {
@@ -5264,114 +5564,221 @@ class FgLibraryView extends ItemView {
         el(c, 'span', 'fgl-ext-chip-val', `★ ${avgExt}`);
       }
 
-      // Overall progress bar
-      const pct = allItems.length > 0 ? Math.round((doneCount / allItems.length) * 100) : 0;
+      const pct = totalParts > 0 ? Math.round((doneCount / totalParts) * 100) : 0;
       const pWrap = el(head, 'div', 'fgl-uni-progress-wrap');
       const pBar = el(pWrap, 'div', 'fgl-uni-progress-bar');
       const pFill = el(pBar, 'div', 'fgl-uni-progress-fill');
       pFill.style.width = `${pct}%`;
-      el(pWrap, 'span', 'fgl-uni-progress-lbl', `${pct}% завершено (${doneCount}/${allItems.length})`);
+      el(pWrap, 'span', 'fgl-uni-progress-lbl', `${pct}% завершено (${doneCount}/${totalParts})`);
 
       // Body
       const body = el(modal, 'div', 'fgl-detail-body fgl-uni-body');
 
-      // Category tabs
-      const catCounts = new Map();
-      for (const it of allItems) {
-        const tv = it.category?.typeValue || 'Other';
-        if (!catCounts.has(tv)) catCounts.set(tv, { label: it.category?.name || tv, count: 0 });
-        catCounts.get(tv).count += 1;
-      }
-      if (catCounts.size > 1) {
-        const tabs = el(body, 'div', 'fgl-uni-tabs');
-        const makeTab = (val, label, count) => {
-          const btn = el(tabs, 'button', `fgl-pill ${activeCatFilter === val ? 'is-active' : ''}`);
-          el(btn, 'span', '', label);
-          el(btn, 'span', 'fgl-pill-count', String(count));
-          btn.addEventListener('click', () => {
-            activeCatFilter = val;
-            renderContent();
-          });
-        };
-        makeTab('', 'Все', allItems.length);
-        for (const [tv, info] of catCounts.entries()) {
-          makeTab(tv, info.label, info.count);
+      // 1. Tracked / selected items grouped by category
+      if (trackedItems.length === 0) {
+        el(
+          body,
+          'div',
+          'fgl-uni-empty-hint',
+          'Пока ни один тайтл из этой вселенной не добавлен в библиотеку. Выберите статус на любой карточке в разделе «Связанное» ниже — она автоматически добавится в нужную категорию.'
+        );
+      } else {
+        const groupsMap = new Map();
+        for (const it of trackedItems) {
+          const tv = it.category?.typeValue || 'Other';
+          const label = tv === 'Book' ? 'Книги / Ранобэ' : (it.category?.name || tv);
+          if (!groupsMap.has(tv)) groupsMap.set(tv, { typeValue: tv, label, items: [] });
+          groupsMap.get(tv).items.push(it);
         }
-      }
-
-      const shown = activeCatFilter
-        ? allItems.filter((i) => i.category?.typeValue === activeCatFilter)
-        : allItems;
-
-      const listEl = el(body, 'div', 'fgl-uni-list');
-      for (const it of shown) {
-        const row = el(listEl, 'div', `fgl-uni-row ${it.statusGroup === 'completed' ? 'is-done' : ''}`);
-        const thumb = el(row, 'div', 'fgl-uni-row-thumb');
-        renderCoverBox(thumb, it);
-        thumb.addEventListener('click', () => this.openDetail(it, { backToUniverse: cleanName }));
-
-        const main = el(row, 'div', 'fgl-uni-row-main');
-        const tLink = el(main, 'div', 'fgl-uni-row-title', it.title);
-        tLink.addEventListener('click', () => this.openDetail(it, { backToUniverse: cleanName }));
-        const metaParts = [
-          it.category?.name,
-          it.universeRole,
-          it.year ? String(it.year) : '',
-          it.myRating !== null ? `Моя ★ ${it.myRating}` : (it.externalRatingDisplay ? `★ ${it.externalRatingDisplay}` : ''),
-        ].filter(Boolean);
-        el(main, 'div', 'fgl-uni-row-meta', metaParts.join(' · '));
-
-        const controls = el(row, 'div', 'fgl-uni-row-controls');
-
-        const statuses = this.index.getStatusesForCategory(it.category.typeValue, it.status);
-        this.createDropdown(controls, {
-          value: it.status,
-          items: statuses.map((s) => ({ value: s, label: s, dot: getStatusGroup(s) })),
-          highlightActive: false,
-          className: 'fgl-dd-table',
-          onChange: async (val) => {
-            if (val === it.status) return;
-            await this.index.updateStatus(it, val);
-            this.renderMain(true);
-            renderContent();
-          },
-        });
-
-        if (supportsProgress(it.category)) {
-          const pCtrl = el(controls, 'div', 'fgl-uni-prog-ctrl');
-          const mBtn = el(pCtrl, 'button', 'fgl-btn fgl-uni-step-btn', '−');
-          mBtn.type = 'button';
-          mBtn.disabled = (it.progress.current ?? 0) <= 0;
-          mBtn.addEventListener('click', async () => {
-            await this.index.updateProgress(it, 'delta', -1);
-            this.renderMain(true);
-            renderContent();
-          });
-          el(pCtrl, 'span', 'fgl-uni-prog-val', it.progress.raw || '0');
-          const pBtn = el(pCtrl, 'button', 'fgl-btn fgl-uni-step-btn', '+');
-          pBtn.type = 'button';
-          pBtn.disabled = it.progress.total !== null && it.progress.total > 0 && (it.progress.current ?? 0) >= it.progress.total;
-          pBtn.addEventListener('click', async () => {
-            await this.index.updateProgress(it, 'delta', 1);
-            this.renderMain(true);
-            renderContent();
-          });
-        }
-
-        if (it.statusGroup !== 'completed') {
-          const doneBtn = el(controls, 'button', 'fgl-btn is-accent fgl-uni-done-btn');
-          doneBtn.type = 'button';
-          doneBtn.title = 'Отметить завершённым';
-          setIcon(doneBtn, 'check');
-          doneBtn.addEventListener('click', async () => {
-            const target = DEFAULT_COMPLETED_STATUS[it.category.typeValue] || 'Просмотрено';
-            if (supportsProgress(it.category) && it.progress.total !== null && it.progress.total > 0) {
-              await this.index.updateProgress(it, 'complete');
+        const sortedGroups = [...groupsMap.values()].sort((a, b) => catRank(a.typeValue) - catRank(b.typeValue));
+        for (const g of sortedGroups) {
+          g.items.sort((a, b) => {
+            if (a.universeOrder !== null && b.universeOrder !== null && a.universeOrder !== b.universeOrder) {
+              return a.universeOrder - b.universeOrder;
             }
-            await this.index.updateStatus(it, target);
-            this.renderMain(true);
-            renderContent();
+            const yDiff = (a.year || 9999) - (b.year || 9999);
+            if (yDiff !== 0) return yDiff;
+            return a.title.localeCompare(b.title, 'ru');
           });
+
+          const secHead = el(body, 'div', 'fgl-uni-sec-head');
+          el(secHead, 'h3', 'fgl-panel-title', g.label).style.margin = '0';
+          el(secHead, 'span', 'fgl-section-count', `${g.items.length}`);
+
+          const grid = el(body, 'div', 'fgl-uni-grid');
+          for (const it of g.items) {
+            const card = el(grid, 'div', `fgl-uni-card ${it.statusGroup === 'completed' ? 'is-done' : ''}`);
+            const poster = el(card, 'div', 'fgl-uni-card-poster');
+            renderCoverBox(poster, it);
+            poster.addEventListener('click', () => this.openDetail(it, { backToUniverse: cleanName }));
+
+            const top = el(poster, 'div', 'fgl-card-top-badges');
+            if (it.universeRole) {
+              el(top, 'span', 'fgl-uni-role-badge', it.universeRole);
+            } else {
+              el(top, 'div');
+            }
+            if (it.myRating !== null) {
+              el(top, 'div', 'fgl-rating-badge is-mine', `★ ${it.myRating}`);
+            } else if (it.externalRatingDisplay) {
+              el(top, 'div', 'fgl-rating-badge is-ext', `★ ${it.externalRatingDisplay}`);
+            }
+
+            if (supportsProgress(it.category) && it.progress.pct !== null && it.progress.pct > 0 && it.progress.pct < 100) {
+              const strip = el(poster, 'div', 'fgl-poster-prog');
+              const fill = el(strip, 'div', 'fgl-poster-prog-fill');
+              fill.style.width = `${it.progress.pct}%`;
+            }
+
+            const cBody = el(card, 'div', 'fgl-uni-card-body');
+            const titleEl = el(cBody, 'div', 'fgl-uni-card-title', it.title);
+            titleEl.title = it.title;
+            titleEl.addEventListener('click', () => this.openDetail(it, { backToUniverse: cleanName }));
+
+            const metaRow = el(cBody, 'div', 'fgl-uni-card-meta');
+            const metaText = [it.year ? String(it.year) : '', supportsProgress(it.category) && it.progress.raw ? it.progress.raw : ''].filter(Boolean).join(' · ');
+            el(metaRow, 'span', '', metaText || it.category?.name || '');
+            if (supportsProgress(it.category) && (it.progress.total === null || (it.progress.current ?? 0) < it.progress.total)) {
+              const p1 = el(metaRow, 'button', 'fgl-plus1-sm', '+1');
+              p1.type = 'button';
+              p1.title = 'Увеличить прогресс на 1';
+              p1.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                await this.index.updateProgress(it, 'delta', 1);
+                this.renderMain(true);
+                renderContent();
+              });
+            }
+
+            const footer = el(card, 'div', 'fgl-uni-card-footer');
+            footer.addEventListener('click', (e) => e.stopPropagation());
+            const statuses = this.index.getStatusesForCategory(it.category.typeValue, it.status);
+            this.createDropdown(footer, {
+              value: it.status,
+              items: [
+                ...statuses.map((s) => ({ value: s, label: s, dot: getStatusGroup(s) })),
+                { value: '__remove__', label: '✕ Убрать из библиотеки' },
+              ],
+              highlightActive: false,
+              className: 'fgl-dd-side fgl-uni-card-dd',
+              onChange: async (val) => {
+                if (val === '__remove__') {
+                  if (!confirm(`Убрать «${it.title}» из библиотеки в корзину?`)) return;
+                  await this.app.fileManager.trashFile(it.file);
+                  this.index.rebuildAll();
+                  this.renderMain(true);
+                  renderContent();
+                  return;
+                }
+                if (val === it.status) return;
+                await this.index.updateStatus(it, val);
+                this.renderMain(true);
+                renderContent();
+              },
+            });
+          }
+        }
+      }
+
+      // 2. Bottom section: "Связанное" (unselected, not yet in library)
+      if (unselectedEntries.length > 0) {
+        el(body, 'div', 'fgl-uni-divider');
+        const relHead = el(body, 'div', 'fgl-uni-sec-head');
+        el(relHead, 'h3', 'fgl-panel-title', 'Связанное').style.margin = '0';
+        el(relHead, 'span', 'fgl-section-count', `${unselectedEntries.length} не выбрано`);
+
+        const typeOrder = ['anime', 'manga', 'ranobe'];
+        const typeLabels = { anime: 'Аниме', manga: 'Манга', ranobe: 'Ранобэ' };
+        const byType = new Map();
+        for (const e of unselectedEntries) {
+          const t = typeOrder.includes(e.entryType) ? e.entryType : 'anime';
+          if (!byType.has(t)) byType.set(t, []);
+          byType.get(t).push(e);
+        }
+
+        const renderUnselectedCards = (entries) => {
+          const grid = el(body, 'div', 'fgl-uni-grid');
+          for (const entry of entries) {
+            const targetCat = this.index.resolveCategoryForUniverseEntry(entry);
+            const card = el(grid, 'div', 'fgl-uni-card is-unselected');
+            const poster = el(card, 'div', 'fgl-uni-card-poster');
+            if (entry.coverUrl) {
+              const img = el(poster, 'img');
+              img.src = entry.coverUrl;
+              img.alt = entry.title;
+              img.loading = 'lazy';
+              img.addEventListener('error', () => {
+                img.remove();
+                el(poster, 'div', 'fgl-cover-fallback', entry.title.slice(0, 2).toUpperCase());
+              });
+            } else {
+              el(poster, 'div', 'fgl-cover-fallback', entry.title.slice(0, 2).toUpperCase());
+            }
+
+            const top = el(poster, 'div', 'fgl-card-top-badges');
+            const badgeText = entry.role || entry.relation || typeLabels[entry.entryType] || '';
+            if (badgeText) el(top, 'span', 'fgl-uni-role-badge', badgeText);
+            else el(top, 'div');
+
+            if (entry.url) {
+              const extA = el(top, 'a', 'fgl-uni-ext-link');
+              extA.href = entry.url;
+              extA.target = '_blank';
+              extA.rel = 'noopener noreferrer';
+              extA.title = 'Открыть на Shikimori';
+              setIcon(extA, 'external-link');
+              extA.addEventListener('click', (ev) => ev.stopPropagation());
+            }
+
+            const cBody = el(card, 'div', 'fgl-uni-card-body');
+            const titleEl = el(cBody, 'div', 'fgl-uni-card-title', entry.title);
+            titleEl.title = entry.title;
+
+            const metaRow = el(cBody, 'div', 'fgl-uni-card-meta');
+            el(metaRow, 'span', '', [typeLabels[entry.entryType] || targetCat.name, entry.year ? String(entry.year) : ''].filter(Boolean).join(' · '));
+
+            const footer = el(card, 'div', 'fgl-uni-card-footer');
+            footer.addEventListener('click', (e) => e.stopPropagation());
+            const statuses = this.index.getStatusesForCategory(targetCat.typeValue);
+            this.createDropdown(footer, {
+              value: '',
+              placeholder: 'Не выбрано',
+              items: statuses.map((s) => ({ value: s, label: s, dot: getStatusGroup(s) })),
+              highlightActive: false,
+              className: 'fgl-dd-side fgl-uni-card-dd',
+              onChange: async (val) => {
+                if (!val) return;
+                const ddBtn = footer.querySelector('.fgl-dd-btn');
+                if (ddBtn) {
+                  ddBtn.disabled = true;
+                  const lbl = ddBtn.querySelector('.fgl-dd-label');
+                  if (lbl) lbl.textContent = 'Добавление…';
+                }
+                try {
+                  await this.index.addUniverseEntryToLibrary(cleanName, entry, val);
+                  new Notice(`Добавлено: ${entry.title} (${val})`);
+                  this.renderMain(true);
+                  renderContent();
+                } catch (err) {
+                  console.warn('fg-library: add from universe failed', err);
+                  new Notice(`Ошибка добавления: ${err?.message || err}`);
+                  renderContent();
+                }
+              },
+            });
+          }
+        };
+
+        const showSubheaders = byType.size > 1;
+        for (const t of typeOrder) {
+          const list = byType.get(t);
+          if (!list || !list.length) continue;
+          if (showSubheaders) {
+            const sub = el(body, 'div', 'fgl-uni-subhead');
+            el(sub, 'span', '', typeLabels[t] || t);
+            el(sub, 'span', 'fgl-section-count', `${list.length}`);
+          }
+          renderUnselectedCards(list);
         }
       }
     };
@@ -7211,79 +7618,25 @@ class FgLibraryView extends ItemView {
           return;
         }
 
-        const total = entries.length;
-        let createdCount = 0;
-        let linkedCount = 0;
-        let failedCount = 0;
+        const coverUrl = entries.find((e) => e.coverUrl && e.entryType === 'anime')?.coverUrl
+          || entries.find((e) => e.coverUrl)?.coverUrl
+          || ref.coverUrl
+          || '';
+        await this.index.saveUniverseRecord({ name: universeName, coverUrl, entries });
 
-        for (let i = 0; i < total; i++) {
-          const entry = entries[i];
-          if (statusLine) {
-            statusLine.textContent = `Добавляю вселенную «${universeName}»: ${i + 1} / ${total} (${entry.title})…`;
-          }
+        // Link any already-existing vault notes (without creating new ones!)
+        let linkedCount = 0;
+        for (const entry of entries) {
+          if (!entry.sourceId) continue;
           const existing = this.index.findBySourceId(entry.sourceId);
           if (existing) {
-            await this.index.setItemUniverse(existing, universeName, entry.role || '', entry.order);
+            await this.index.setItemUniverse(existing, universeName, entry.role || entry.relation || '', entry.order);
             linkedCount += 1;
-            continue;
-          }
-          const cat = entry.entryType === 'anime'
-            ? (cats.find((c) => c.contentType === 'anime') || cats[0])
-            : entry.entryType === 'ranobe'
-              ? (cats.find((c) => c.contentType === 'book') || cats.find((c) => c.contentType === 'comic') || cats[0])
-              : (cats.find((c) => c.contentType === 'comic') || cats[0]);
-
-          let details = null;
-          try {
-            if (entry.source === 'shikimori') {
-              details = await MetadataProviders.fetchShikimoriDetails(entry.id, entry.entryType !== 'anime', {
-                skipAniList: true,
-                isRanobe: entry.entryType === 'ranobe',
-              });
-            } else if (entry.source === 'anilist') {
-              details = await MetadataProviders.fetchAniListDetails(entry.id, entry.entryType !== 'anime');
-            }
-          } catch (err) {
-            console.warn('fg-library: universe entry details failed', entry, err);
-          }
-
-          const entryDraft = {
-            ...createEmptyDraft(cat),
-            ...(details || {
-              title: entry.title,
-              year: entry.year || '',
-              coverUrl: entry.coverUrl || '',
-              url: entry.url || '',
-              source: entry.source || 'shikimori',
-              sourceId: entry.sourceId || '',
-            }),
-            status: pickDefaultStatus(cat.typeValue),
-            universe: universeName,
-            universeRole: entry.role || '',
-            universeOrder: entry.order,
-          };
-          if (!entryDraft.title) entryDraft.title = entry.title;
-          if (!entryDraft.coverUrl && entryDraft.coverCandidates?.length) entryDraft.coverUrl = entryDraft.coverCandidates[0];
-          else if (!entryDraft.coverUrl && entry.coverUrl) entryDraft.coverUrl = entry.coverUrl;
-
-          try {
-            await this.index.createTitleNote(cat, entryDraft);
-            createdCount += 1;
-          } catch (err) {
-            console.warn('fg-library: universe create failed', entry.title, err);
-            failedCount += 1;
-          }
-
-          if (i < total - 1) {
-            await new Promise((res) => setTimeout(res, 200));
           }
         }
 
-        const msgParts = [`Вселенная «${universeName}»`];
-        if (createdCount) msgParts.push(`добавлено: ${createdCount}`);
-        if (linkedCount) msgParts.push(`связано: ${linkedCount}`);
-        if (failedCount) msgParts.push(`ошибок: ${failedCount}`);
-        new Notice(msgParts.join(' · '));
+        const extraInfo = linkedCount > 0 ? ` · уже в библиотеке: ${linkedCount}` : '';
+        new Notice(`Вселенная «${universeName}» добавлена (${entries.length} частей${extraInfo}) — выберите статусы нужных тайтлов`);
         this.closeOverlay();
         this.renderMain(true);
         this.openUniverseModal(universeName);
@@ -10273,6 +10626,7 @@ class FgLibraryPlugin extends Plugin {
         ? cloneCategories(loaded.categories)
         : (needsSave = true, cloneCategories(DEFAULT_CATEGORIES)),
       customCollections: Array.isArray(loaded.customCollections) ? loaded.customCollections : [],
+      universes: Array.isArray(loaded.universes) ? loaded.universes : [],
       gridCols: Number.isInteger(loaded.gridCols) ? loaded.gridCols : DEFAULT_SETTINGS.gridCols,
     };
     if (needsSave) {
@@ -10409,6 +10763,7 @@ FgLibraryPlugin._helpers = {
   sumSeasonsProgress,
   scoreSearchMatch,
   normalizeUniverseTitle,
+  splitUniverseEntries,
   applyMetadataMergeToFm,
   MetadataProviders,
   urlHost,
