@@ -16,12 +16,12 @@
 ## Установка через BRAT (рекомендуется, с обновлениями)
 
 1. Установите плагин **BRAT** из каталога плагинов сообщества Obsidian.
-2. В настройках BRAT нажмите **Add Beta plugin**, вставьте ссылку `https://github.com/fdgoddessapps/FgLibrary` и подтвердите.
+2. В настройках BRAT нажмите **Add Beta plugin**, вставьте ссылку `https://github.com/fggoddessapps/FgLibrary` и подтвердите.
 3. Включите **FgLibrary** в **Настройки → Сторонние плагины**.
 
 ## Ручная установка
 
-1. Скачайте `main.js`, `manifest.json` и `styles.css` из последнего [релиза](https://github.com/fdgoddessapps/FgLibrary/releases/latest).
+1. Скачайте `main.js`, `manifest.json` и `styles.css` из последнего [релиза](https://github.com/fggoddessapps/FgLibrary/releases/latest).
 2. Скопируйте их в `<папка-хранилища>/.obsidian/plugins/fg-library/`.
 3. Перезапустите Obsidian (или обновите список плагинов) и включите **FgLibrary** в **Настройки → Сторонние плагины**.
 
