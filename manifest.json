@@ -1,0 +1,10 @@
+{
+  "id": "fg-library",
+  "name": "FgLibrary",
+  "version": "1.0.0",
+  "minAppVersion": "1.8.7",
+  "description": "Современный кинотеатральный интерфейс и менеджер медиатеки.",
+  "author": "FGoddess",
+  "authorUrl": "https://github.com/fdgoddessapps",
+  "isDesktopOnly": true
+}
