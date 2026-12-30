@@ -5320,3 +5320,538 @@
     height: 240px;
   }
 }
+
+/* ==========================================================================
+   Unified Add Search, Universes & Per-Season Episode Tracker
+   ========================================================================== */
+
+.fgl-add-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  flex-wrap: wrap;
+}
+
+.fgl-add-sort-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.fgl-add-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.fgl-add-cat-badge {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(168, 85, 247, 0.16);
+  border: 1px solid rgba(192, 132, 252, 0.34);
+  color: #e9d5ff;
+  white-space: nowrap;
+}
+
+.fgl-add-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Universe toggle button in catalog */
+.fgl-root .fgl-uni-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fgl-root .fgl-uni-toggle.is-active {
+  color: #fff;
+  background: rgba(168, 85, 247, 0.24);
+  border-color: rgba(192, 132, 252, 0.6);
+}
+
+.fgl-uni-toggle svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Stacked Universe Card in catalog grid */
+.fgl-card.is-universe .fgl-card-poster {
+  overflow: visible;
+  z-index: 1;
+}
+
+.fgl-card.is-universe .fgl-card-poster > img,
+.fgl-card.is-universe .fgl-card-poster > .fgl-cover-fallback {
+  border-radius: var(--radius-md);
+}
+
+.fgl-card.is-universe .fgl-card-poster::before,
+.fgl-card.is-universe .fgl-card-poster::after {
+  content: "";
+  position: absolute;
+  left: 7px;
+  right: 7px;
+  height: 12px;
+  border-radius: 10px 10px 0 0;
+  pointer-events: none;
+  z-index: -1;
+}
+
+.fgl-card.is-universe .fgl-card-poster::before {
+  top: -5px;
+  background: rgba(168, 85, 247, 0.26);
+  border: 1px solid rgba(192, 132, 252, 0.35);
+}
+
+.fgl-card.is-universe .fgl-card-poster::after {
+  top: -10px;
+  left: 14px;
+  right: 14px;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.26);
+}
+
+.fgl-uni-count-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #f8fafc;
+  background: rgba(15, 19, 31, 0.86);
+  border: 1px solid rgba(192, 132, 252, 0.5);
+  backdrop-filter: blur(8px);
+}
+
+.fgl-uni-count-badge svg {
+  width: 12px;
+  height: 12px;
+  color: #c084fc;
+}
+
+/* Universe Panel Modal */
+.fgl-universe-modal {
+  max-width: 1080px;
+}
+
+.fgl-uni-hero {
+  min-height: 210px;
+}
+
+.fgl-uni-poster {
+  width: 140px;
+}
+
+.fgl-uni-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.fgl-root .fgl-uni-rename-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+}
+
+.fgl-uni-rename-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.fgl-uni-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  max-width: 420px;
+}
+
+.fgl-uni-progress-bar {
+  flex: 1;
+  height: 7px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.fgl-uni-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #38bdf8, #a855f7, #ec4899);
+  transition: width 200ms var(--ease);
+}
+
+.fgl-uni-progress-lbl {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.fgl-uni-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 24px 28px;
+}
+
+.fgl-uni-empty-hint {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px dashed rgba(192, 132, 252, 0.3);
+  background: rgba(168, 85, 247, 0.06);
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.fgl-uni-sec-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.fgl-uni-subhead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+.fgl-uni-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 10px 0 4px;
+}
+
+.fgl-uni-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 14px;
+}
+
+.fgl-uni-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  transition: transform 150ms var(--ease), border-color 150ms var(--ease), background 150ms var(--ease);
+}
+
+.fgl-uni-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.fgl-uni-card.is-done {
+  border-color: rgba(56, 189, 248, 0.38);
+  background: rgba(56, 189, 248, 0.06);
+}
+
+.fgl-uni-card.is-unselected {
+  opacity: 0.92;
+  border-style: dashed;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.fgl-uni-card.is-unselected:hover {
+  opacity: 1;
+  border-style: solid;
+  border-color: rgba(192, 132, 252, 0.45);
+}
+
+.fgl-uni-card-poster {
+  position: relative;
+  aspect-ratio: 2 / 3;
+  background: #141925;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.fgl-uni-card.is-unselected .fgl-uni-card-poster {
+  cursor: default;
+}
+
+.fgl-uni-card-poster > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.fgl-uni-role-badge {
+  max-width: 72%;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #f3e8ff;
+  background: rgba(15, 19, 31, 0.84);
+  border: 1px solid rgba(192, 132, 252, 0.38);
+  backdrop-filter: blur(6px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fgl-uni-ext-link {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-grid;
+  place-items: center;
+  background: rgba(15, 19, 31, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #e2e8f0;
+  text-decoration: none;
+  flex-shrink: 0;
+}
+
+.fgl-uni-ext-link:hover {
+  background: rgba(168, 85, 247, 0.38);
+  border-color: rgba(192, 132, 252, 0.6);
+  color: #fff;
+}
+
+.fgl-uni-ext-link svg {
+  width: 12px;
+  height: 12px;
+}
+
+.fgl-uni-card-body {
+  padding: 9px 10px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+}
+
+.fgl-uni-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+  cursor: pointer;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 2.6em;
+}
+
+.fgl-uni-card.is-unselected .fgl-uni-card-title {
+  cursor: default;
+}
+
+.fgl-uni-card:not(.is-unselected) .fgl-uni-card-title:hover {
+  color: #e9d5ff;
+}
+
+.fgl-uni-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  min-height: 22px;
+}
+
+.fgl-uni-card-footer {
+  padding: 0 8px 8px;
+}
+
+.fgl-root .fgl-dd-btn.fgl-uni-card-dd {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px 0 10px;
+  font-size: 12px;
+  border-radius: 7px;
+  justify-content: space-between;
+}
+
+.fgl-uni-card.is-unselected .fgl-dd-btn.fgl-uni-card-dd {
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+/* Per-Season Episode Tracker */
+.fgl-seasons-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fgl-seasons-head {
+  margin-bottom: 0;
+}
+
+.fgl-seasons-empty {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.fgl-seasons-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.fgl-season-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  transition: border-color 140ms var(--ease), background 140ms var(--ease);
+}
+
+.fgl-season-card:hover {
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.fgl-season-card.is-done {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.09);
+}
+
+.fgl-season-card.is-watching {
+  border-color: rgba(168, 85, 247, 0.42);
+  background: rgba(168, 85, 247, 0.08);
+}
+
+.fgl-season-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fgl-root .fgl-season-check {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.fgl-root .fgl-season-check.is-done {
+  background: linear-gradient(135deg, #38bdf8, #8b5cf6);
+  border-color: transparent;
+  color: #fff;
+}
+
+.fgl-season-check svg {
+  width: 13px;
+  height: 13px;
+}
+
+.fgl-season-name {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.fgl-season-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.fgl-root .fgl-season-step {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  display: inline-grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.fgl-root .fgl-season-inp {
+  width: 44px;
+  height: 24px;
+  padding: 0 4px !important;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  -moz-appearance: textfield;
+}
+
+.fgl-root .fgl-season-inp::-webkit-inner-spin-button,
+.fgl-root .fgl-season-inp::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.fgl-season-tot {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  margin-right: auto;
+  white-space: nowrap;
+}
+
+.fgl-season-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.fgl-season-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #38bdf8, #a855f7);
+  transition: width 180ms var(--ease);
+}
+
+@media (max-width: 720px) {
+  .fgl-uni-grid {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  }
+}

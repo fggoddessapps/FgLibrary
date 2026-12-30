@@ -31,6 +31,7 @@ const DEFAULT_SETTINGS = {
   autoEnrichLinks: true,
   categories: DEFAULT_CATEGORIES,
   customCollections: [],
+  universes: [],
   gridCols: 6,
 };
 
@@ -190,6 +191,128 @@ function parseProgress(val) {
     return { current: Number(single[1]), total: null, raw, pct: null };
   }
   return { current: null, total: null, raw, pct: null };
+}
+
+function parseSeasons(rawList) {
+  const arr = toArray(rawList);
+  const byNum = new Map();
+  for (const entry of arr) {
+    const s = String(entry || '').trim();
+    if (!s) continue;
+    const m = s.match(/^(?:S|Сезон\s*)?(\d+)\s*[:\-–]\s*(\d+)\s*\/\s*(\d+)$/i);
+    if (m) {
+      const season = Number(m[1]);
+      const total = Math.max(0, Number(m[3]));
+      const watched = Math.max(0, Math.min(total > 0 ? total : Infinity, Number(m[2])));
+      if (season > 0) byNum.set(season, { season, watched, total });
+      continue;
+    }
+    const m2 = s.match(/^(?:S|Сезон\s*)?(\d+)\s*[:\-–]\s*(\d+)$/i);
+    if (m2) {
+      const season = Number(m2[1]);
+      const total = Math.max(0, Number(m2[2]));
+      if (season > 0) byNum.set(season, { season, watched: 0, total });
+    }
+  }
+  return [...byNum.values()].sort((a, b) => a.season - b.season);
+}
+
+function formatSeasons(seasons) {
+  if (!Array.isArray(seasons)) return [];
+  return [...seasons]
+    .filter((s) => s && Number(s.season) > 0)
+    .sort((a, b) => Number(a.season) - Number(b.season))
+    .map((s) => {
+      const season = Number(s.season);
+      const total = Math.max(0, Number(s.total) || 0);
+      const watched = Math.max(0, total > 0 ? Math.min(total, Number(s.watched) || 0) : (Number(s.watched) || 0));
+      return `S${season}: ${watched}/${total}`;
+    });
+}
+
+function mergeSeasons(existingRaw, fetchedSeasons) {
+  const existing = parseSeasons(existingRaw);
+  const map = new Map(existing.map((s) => [s.season, { ...s }]));
+  for (const fs of (Array.isArray(fetchedSeasons) ? fetchedSeasons : [])) {
+    const season = Number(fs?.season);
+    if (!Number.isFinite(season) || season <= 0) continue;
+    const fTotal = Math.max(0, Number(fs.total) || 0);
+    const prev = map.get(season);
+    if (prev) {
+      const nextTotal = fTotal > prev.total ? fTotal : prev.total;
+      const nextWatched = nextTotal > 0 ? Math.min(prev.watched, nextTotal) : prev.watched;
+      map.set(season, { season, watched: nextWatched, total: nextTotal });
+    } else {
+      map.set(season, { season, watched: 0, total: fTotal });
+    }
+  }
+  return [...map.values()].sort((a, b) => a.season - b.season);
+}
+
+function sumSeasonsProgress(seasons) {
+  const list = Array.isArray(seasons) ? seasons : [];
+  let watched = 0;
+  let total = 0;
+  let completedSeasons = 0;
+  for (const s of list) {
+    const t = Math.max(0, Number(s.total) || 0);
+    const w = Math.max(0, t > 0 ? Math.min(t, Number(s.watched) || 0) : (Number(s.watched) || 0));
+    watched += w;
+    total += t;
+    if (t > 0 && w >= t) completedSeasons += 1;
+  }
+  return { watched, total, completedSeasons, totalSeasons: list.length };
+}
+
+function scoreSearchMatch(query, result) {
+  const norm = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^\p{L}\p{N}\s]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  const q = norm(query);
+  if (!q) return 0;
+  const titles = [norm(result?.title), norm(result?.subtitle)].filter(Boolean);
+  let best = 0;
+  const words = q.split(' ').filter(Boolean);
+  for (const t of titles) {
+    if (t === q) best = Math.max(best, 100);
+    else if (t.startsWith(q)) best = Math.max(best, 80);
+    else if (words.length > 0 && words.every((w) => t.includes(w))) best = Math.max(best, 60);
+    else if (t.includes(q)) best = Math.max(best, 40);
+    else best = Math.max(best, 15);
+  }
+  const rating = Number(result?.rating);
+  const ratingBonus = Number.isFinite(rating) && rating > 0 ? Math.min(9.99, rating) * 0.5 : 0;
+  return best + ratingBonus;
+}
+
+function normalizeUniverseTitle(rawTitle) {
+  let s = String(rawTitle || '').trim();
+  if (!s) return '';
+  s = s.replace(/\s*[—–\-:.]\s*(?:Глава|Часть|Том|Сезон|Part|Season|Arc)(?=\s|$|[0-9.:—–\-]).*$/i, '');
+  s = s.replace(/\s*\(\s*(?:TV|ТВ|OVA|ONA|Movie|Фильм|Спецвыпуск|\d{4})\s*\)\s*$/i, '');
+  s = s.replace(/\s+(?:Часть|Сезон|Part|Season|TV|ТВ)\s*\d+(?:\.\d+)?$/i, '');
+  s = s.replace(/\s+(?:[2-9]|\d{2}|II|III|IV|V|VI|VII|VIII|IX|X)(?:\s*[.:—–\-]\s*.*)?$/i, '');
+  return s.replace(/[\s.:—–\-]+$/, '').trim() || String(rawTitle || '').trim();
+}
+
+function splitUniverseEntries(universeName, libraryItems, savedEntries) {
+  const cleanName = String(universeName || '').trim();
+  const savedList = Array.isArray(savedEntries) ? savedEntries : [];
+  const savedSourceIds = new Set(savedList.map((e) => String(e?.sourceId || '').trim()).filter(Boolean));
+  const trackedByPath = new Map();
+  for (const it of (Array.isArray(libraryItems) ? libraryItems : [])) {
+    if (!it || !it.path) continue;
+    const matchByName = Boolean(cleanName && it.universe === cleanName);
+    const matchBySource = Boolean(it.sourceId && savedSourceIds.has(it.sourceId));
+    if (matchByName || matchBySource) {
+      trackedByPath.set(it.path, it);
+    }
+  }
+  const trackedItems = [...trackedByPath.values()];
+  const trackedSourceIds = new Set(trackedItems.map((i) => String(i.sourceId || '').trim()).filter(Boolean));
+  const unselectedEntries = savedList.filter((e) => {
+    const sid = String(e?.sourceId || '').trim();
+    return !sid || !trackedSourceIds.has(sid);
+  });
+  return { trackedItems, unselectedEntries };
 }
 
 function parseDateValue(val) {
@@ -1313,6 +1436,98 @@ const MetadataProviders = {
     return { results: [], error: '' };
   },
 
+  async searchShikimoriRanobe(query) {
+    const shiki = await this.requestJson(
+      `https://shikimori.io/api/ranobe?search=${encodeURIComponent(query)}&limit=8`,
+      { headers: { 'User-Agent': 'FgLibrary/1.0' } }
+    );
+    if (shiki.ok && Array.isArray(shiki.json) && shiki.json.length > 0) {
+      const results = shiki.json.map((it) => {
+        const coverPath = it.image?.original || it.image?.preview || '';
+        const cover = coverPath ? (coverPath.startsWith('http') ? coverPath : `https://shikimori.io${coverPath}`) : '';
+        const chPart = it.chapters ? `${it.chapters} гл.` : (it.volumes ? `${it.volumes} т.` : '');
+        return {
+          provider: 'shikimori-ranobe',
+          id: String(it.id),
+          title: String(it.russian || it.name || '').trim(),
+          subtitle: it.russian && it.name && it.russian !== it.name ? String(it.name) : '',
+          year: safeYear(it.aired_on),
+          rating: it.score && Number(it.score) > 0 ? String(it.score) : '',
+          coverUrl: cover,
+          extra: ['Ранобэ', chPart].filter(Boolean).join(' · '),
+        };
+      });
+      return { results, error: '' };
+    }
+    return { results: [], error: shiki.ok ? '' : 'Shikimori (ранобэ) временно недоступен.' };
+  },
+
+  async searchAll(categories, query) {
+    const q = String(query || '').trim();
+    if (!q) return { results: [], errors: [] };
+    const cats = Array.isArray(categories) ? categories : [];
+    const byType = new Map();
+    for (const c of cats) {
+      if (c && c.contentType && c.contentType !== 'manual' && !byType.has(c.contentType)) {
+        byType.set(c.contentType, c);
+      }
+    }
+    const badgeByContentType = {
+      anime: 'Аниме',
+      comic: 'Манга',
+      movie: 'Фильм',
+      series: 'Сериал',
+      game: 'Игра',
+      book: 'Книга',
+    };
+    const tasks = [];
+    for (const [ct, cat] of byType.entries()) {
+      tasks.push({
+        label: cat.name || badgeByContentType[ct] || ct,
+        badge: badgeByContentType[ct] || cat.name || ct,
+        cat,
+        promise: this.search(ct, q),
+      });
+    }
+    const ranobeCat = byType.get('book') || byType.get('comic') || null;
+    if (ranobeCat) {
+      tasks.push({
+        label: 'Ранобэ',
+        badge: 'Ранобэ',
+        cat: ranobeCat,
+        promise: this.searchShikimoriRanobe(q),
+      });
+    }
+    const settled = await Promise.allSettled(tasks.map((t) => t.promise));
+    const combined = [];
+    const errors = [];
+    const seen = new Set();
+    settled.forEach((s, idx) => {
+      const task = tasks[idx];
+      if (s.status !== 'fulfilled') {
+        errors.push(`${task.label}: ошибка сети`);
+        return;
+      }
+      const { results = [], error = '' } = s.value || {};
+      if (error && !results.length) errors.push(error);
+      for (const r of results) {
+        const key = `${r.provider}:${r.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        combined.push({
+          ...r,
+          catTypeValue: task.cat.typeValue,
+          catName: task.cat.name,
+          catFolder: task.cat.folder,
+          contentType: task.cat.contentType,
+          mediaBadge: r.provider === 'shikimori-ranobe' ? 'Ранобэ' : task.badge,
+        });
+      }
+    });
+    combined.sort((a, b) => scoreSearchMatch(q, b) - scoreSearchMatch(q, a));
+    return { results: combined, errors };
+  },
+
   async searchShikimoriOrAniList(query, isManga) {
     const segment = isManga ? 'mangas' : 'animes';
     const shiki = await this.requestJson(
@@ -1498,6 +1713,9 @@ const MetadataProviders = {
     if (ref.provider === 'shikimori-anime' || ref.provider === 'shikimori-manga') {
       return this.fetchShikimoriDetails(ref.id, ref.provider === 'shikimori-manga');
     }
+    if (ref.provider === 'shikimori-ranobe') {
+      return this.fetchShikimoriDetails(ref.id, true, { isRanobe: true });
+    }
     if (ref.provider === 'anilist-anime' || ref.provider === 'anilist-manga') {
       return this.fetchAniListDetails(ref.id, ref.provider === 'anilist-manga', ref.malId);
     }
@@ -1522,11 +1740,17 @@ const MetadataProviders = {
     return null;
   },
 
-  async fetchShikimoriDetails(id, isManga) {
-    const segment = isManga ? 'mangas' : 'animes';
-    const res = await this.requestJson(`https://shikimori.io/api/${segment}/${id}`, {
+  async fetchShikimoriDetails(id, isManga, opts = {}) {
+    const { skipAniList = false, isRanobe = false } = opts || {};
+    const segment = isRanobe ? 'ranobe' : (isManga ? 'mangas' : 'animes');
+    let res = await this.requestJson(`https://shikimori.io/api/${segment}/${id}`, {
       headers: { 'User-Agent': 'FgLibrary/1.0' },
     });
+    if ((!res.ok || !res.json) && isRanobe) {
+      res = await this.requestJson(`https://shikimori.io/api/mangas/${id}`, {
+        headers: { 'User-Agent': 'FgLibrary/1.0' },
+      });
+    }
     if (!res.ok || !res.json) return null;
     const d = res.json;
     const ruTitle = String(d.russian || '').trim();
@@ -1585,22 +1809,317 @@ const MetadataProviders = {
     };
 
     // Best-effort AniList enrichment (AniList score, manga authors/chapters)
-    try {
-      const aniRes = await this.fetchAniListByMal(Number(id), isManga);
-      if (aniRes) {
-        if (aniRes.averageScore && Number(aniRes.averageScore) > 0) {
-          out.ratings['Rating AniList'] = Math.round(Number(aniRes.averageScore)) / 10;
+    if (!skipAniList) {
+      try {
+        const aniRes = await this.fetchAniListByMal(Number(id), isManga);
+        if (aniRes) {
+          if (aniRes.averageScore && Number(aniRes.averageScore) > 0) {
+            out.ratings['Rating AniList'] = Math.round(Number(aniRes.averageScore)) / 10;
+          }
+          if (!out.creators.length && aniRes.creators.length) out.creators = aniRes.creators;
+          if (!out.totalProgress && aniRes.totalProgress) out.totalProgress = aniRes.totalProgress;
+          if (aniRes.coverUrl && !out.coverCandidates.includes(aniRes.coverUrl)) {
+            out.coverCandidates.push(aniRes.coverUrl);
+          }
         }
-        if (!out.creators.length && aniRes.creators.length) out.creators = aniRes.creators;
-        if (!out.totalProgress && aniRes.totalProgress) out.totalProgress = aniRes.totalProgress;
-        if (aniRes.coverUrl && !out.coverCandidates.includes(aniRes.coverUrl)) {
-          out.coverCandidates.push(aniRes.coverUrl);
-        }
+      } catch {
+        // ignore optional AniList error
       }
-    } catch {
-      // ignore optional AniList error
     }
     return out;
+  },
+
+  async fetchUniverse(ref) {
+    if (!ref) return { universeName: '', entries: [] };
+    const isNoiseKind = (k) => /cm|pv|music|реклам|промо|клип/i.test(String(k || ''));
+    const isNoiseRelation = (rel) => /^(character|other|общий персонаж|прочее)$/i.test(String(rel || '').trim());
+    const relationRu = (rel, relRu) => {
+      if (relRu) return String(relRu).trim();
+      const map = {
+        sequel: 'Продолжение',
+        prequel: 'Предыстория',
+        side_story: 'Ответвление',
+        spin_off: 'Спин-офф',
+        adaptation: 'Адаптация',
+        alternative_version: 'Альт. версия',
+        alternative_setting: 'Альт. сеттинг',
+        summary: 'Рекап',
+        parent_story: 'Основной сюжет',
+        full_story: 'Полная история',
+      };
+      return map[String(rel || '').toLowerCase()] || '';
+    };
+
+    const entriesMap = new Map();
+    const addEntry = (e) => {
+      if (!e || !e.id) return;
+      const key = `${e.entryType}:${e.id}`;
+      if (entriesMap.has(key)) {
+        const prev = entriesMap.get(key);
+        if (!prev.coverUrl && e.coverUrl) prev.coverUrl = e.coverUrl;
+        if (!prev.year && e.year) prev.year = e.year;
+        if (!prev.relation && e.relation) prev.relation = e.relation;
+        if (!prev.kind && e.kind) prev.kind = e.kind;
+        return;
+      }
+      entriesMap.set(key, { ...e });
+    };
+
+    const toAbsShiki = (p) => {
+      if (!p) return '';
+      return String(p).startsWith('http') ? String(p) : `https://shikimori.io${p}`;
+    };
+
+    const provider = String(ref.provider || '');
+    const startId = String(ref.id || '').trim();
+    const malId = ref.malId ? String(ref.malId).trim() : (provider.startsWith('shikimori-') ? startId : '');
+    const isShikiCapable = provider.startsWith('shikimori-') || Boolean(malId);
+    const startIsRanobe = provider === 'shikimori-ranobe';
+    const startIsManga = provider === 'shikimori-manga' || provider === 'anilist-manga' || startIsRanobe;
+
+    const kindLabelForEntry = (entryType, rawKind) => {
+      const k = String(rawKind || '').toLowerCase();
+      if (entryType === 'ranobe') return 'Ранобэ';
+      if (entryType === 'manga') {
+        if (k === 'manhwa') return 'Манхва';
+        if (k === 'manhua') return 'Маньхуа';
+        if (k === 'one_shot') return 'Ваншот';
+        return 'Манга';
+      }
+      if (/tv|сериал/i.test(k)) return 'TV Сериал';
+      if (/movie|фильм/i.test(k)) return 'Фильм';
+      if (/ova/i.test(k)) return 'OVA';
+      if (/ona/i.test(k)) return 'ONA';
+      if (/special|спец/i.test(k)) return 'Спецвыпуск';
+      return rawKind ? String(rawKind) : 'Аниме';
+    };
+
+    let universeBaseTitle = normalizeUniverseTitle(ref.title || '');
+    const hdrs = { headers: { 'User-Agent': 'FgLibrary/1.0' } };
+
+    const collectAnimeFranchise = async (animeId) => {
+      const fr = await this.requestJson(`https://shikimori.io/api/animes/${animeId}/franchise`, hdrs);
+      const nodes = Array.isArray(fr.json?.nodes) ? fr.json.nodes : [];
+      const linkRelMap = new Map();
+      if (Array.isArray(fr.json?.links)) {
+        for (const l of fr.json.links) {
+          if (l.target_id && l.relation && !linkRelMap.has(String(l.target_id))) {
+            linkRelMap.set(String(l.target_id), relationRu(l.relation));
+          }
+        }
+      }
+      let earliestTv = null;
+      for (const n of nodes) {
+        if (!n || !n.id || isNoiseKind(n.kind)) continue;
+        const nid = String(n.id);
+        const yr = safeYear(n.year);
+        const title = String(n.name || '').trim();
+        addEntry({
+          entryType: 'anime',
+          id: nid,
+          title,
+          year: yr,
+          kind: String(n.kind || 'TV'),
+          relation: nid === String(animeId) ? 'Основное' : (linkRelMap.get(nid) || kindLabelForEntry('anime', n.kind)),
+          coverUrl: toAbsShiki(n.image_url),
+          url: n.url ? (String(n.url).startsWith('http') ? n.url : `https://shikimori.io${n.url}`) : `https://shikimori.io/animes/${nid}`,
+          source: 'shikimori',
+          sourceId: `mal:${nid}`,
+        });
+        if (/tv|сериал/i.test(String(n.kind || '')) && !/спец|special/i.test(String(n.kind || ''))) {
+          if (!earliestTv || (yr && (!earliestTv.year || yr < earliestTv.year))) {
+            earliestTv = { id: nid, year: yr, title };
+          }
+        }
+      }
+      return earliestTv;
+    };
+
+    const collectRelated = async (kindSegment, itemId, { includeOther = false } = {}) => {
+      const rel = await this.requestJson(`https://shikimori.io/api/${kindSegment}/${itemId}/related`, hdrs);
+      const list = Array.isArray(rel.json) ? rel.json : [];
+      const foundMangaIds = [];
+      const foundAnimeIds = [];
+      for (const r of list) {
+        const relKey = String(r.relation || '');
+        if (/^character$/i.test(relKey)) continue;
+        if (!includeOther && isNoiseRelation(relKey)) continue;
+        const rRu = relationRu(relKey, r.relation_russian);
+        if (r.anime && r.anime.id && !isNoiseKind(r.anime.kind)) {
+          const aid = String(r.anime.id);
+          foundAnimeIds.push({ id: aid, kind: String(r.anime.kind || ''), year: safeYear(r.anime.aired_on) });
+          addEntry({
+            entryType: 'anime',
+            id: aid,
+            title: String(r.anime.russian || r.anime.name || '').trim(),
+            year: safeYear(r.anime.aired_on),
+            kind: String(r.anime.kind || ''),
+            relation: rRu || kindLabelForEntry('anime', r.anime.kind),
+            coverUrl: toAbsShiki(r.anime.image?.original || r.anime.image?.preview),
+            url: r.anime.url ? toAbsShiki(r.anime.url) : `https://shikimori.io/animes/${aid}`,
+            source: 'shikimori',
+            sourceId: `mal:${aid}`,
+          });
+        } else if (r.manga && r.manga.id) {
+          const mid = String(r.manga.id);
+          const mk = String(r.manga.kind || '').toLowerCase();
+          const isLn = mk === 'light_novel' || mk === 'novel';
+          foundMangaIds.push({ id: mid, isLn, relKey, year: safeYear(r.manga.aired_on) });
+          addEntry({
+            entryType: isLn ? 'ranobe' : 'manga',
+            id: mid,
+            title: String(r.manga.russian || r.manga.name || '').trim(),
+            year: safeYear(r.manga.aired_on),
+            kind: mk || 'manga',
+            relation: rRu || kindLabelForEntry(isLn ? 'ranobe' : 'manga', mk),
+            coverUrl: toAbsShiki(r.manga.image?.original || r.manga.image?.preview),
+            url: r.manga.url ? toAbsShiki(r.manga.url) : `https://shikimori.io/${isLn ? 'ranobe' : 'mangas'}/${mid}`,
+            source: 'shikimori',
+            sourceId: `manga:${mid}`,
+          });
+        }
+      }
+      return { foundMangaIds, foundAnimeIds };
+    };
+
+    if (isShikiCapable && malId) {
+      // Seed starting entry so it is always included
+      const startEntryType = startIsRanobe ? 'ranobe' : (startIsManga ? 'manga' : 'anime');
+      addEntry({
+        entryType: startEntryType,
+        id: malId,
+        title: String(ref.title || '').trim(),
+        year: safeYear(ref.year),
+        kind: startIsRanobe ? 'light_novel' : (startIsManga ? 'manga' : 'tv'),
+        relation: 'Основное',
+        coverUrl: ref.coverUrl || '',
+        url: `https://shikimori.io/${startIsRanobe ? 'ranobe' : (startIsManga ? 'mangas' : 'animes')}/${malId}`,
+        source: 'shikimori',
+        sourceId: startIsManga ? `manga:${malId}` : `mal:${malId}`,
+      });
+
+      if (!startIsManga) {
+        const earliestTv = await collectAnimeFranchise(malId);
+        if (earliestTv?.title) universeBaseTitle = normalizeUniverseTitle(earliestTv.title);
+        const rel1 = await collectRelated('animes', malId);
+        const allMangaLinks = [...rel1.foundMangaIds];
+        if (earliestTv && earliestTv.id !== malId) {
+          const relRoot = await collectRelated('animes', earliestTv.id);
+          allMangaLinks.push(...relRoot.foundMangaIds);
+        }
+        const primaryLn = allMangaLinks.find((m) => m.isLn && /^adaptation$/i.test(m.relKey))
+          || allMangaLinks.find((m) => m.isLn)
+          || allMangaLinks.find((m) => /^adaptation$/i.test(m.relKey))
+          || allMangaLinks[0];
+        if (primaryLn?.id) {
+          await collectRelated('mangas', primaryLn.id);
+        }
+      } else {
+        const rel1 = await collectRelated('mangas', malId);
+        const tvAnime = rel1.foundAnimeIds
+          .filter((a) => /^tv$/i.test(a.kind))
+          .sort((a, b) => (a.year || 9999) - (b.year || 9999))[0]
+          || rel1.foundAnimeIds[0];
+        if (tvAnime?.id) {
+          const earliestTv = await collectAnimeFranchise(tvAnime.id);
+          if (earliestTv?.title) universeBaseTitle = normalizeUniverseTitle(earliestTv.title);
+        }
+      }
+    }
+
+    // Fallback to AniList GraphQL if Shikimori yielded <= 1 entry
+    if (entriesMap.size <= 1 && (provider.startsWith('anilist-') || malId)) {
+      const mediaType = startIsManga ? 'MANGA' : 'ANIME';
+      const numId = provider.startsWith('anilist-') ? Number(startId) : Number(malId);
+      const idArg = provider.startsWith('anilist-') ? 'id:$id' : 'idMal:$id';
+      if (Number.isSafeInteger(numId) && numId > 0) {
+        const gql = `query($id:Int){Media(${idArg},type:${mediaType}){id idMal format title{romaji english native} startDate{year} coverImage{large} siteUrl relations{edges{relationType node{id idMal type format title{romaji english native} startDate{year} coverImage{large} siteUrl}}}}}`;
+        const ani = await this.requestJson('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: gql, variables: { id: numId } }),
+        });
+        const m = ani.json?.data?.Media;
+        if (m) {
+          const pickTitle = (t) => String(t?.english || t?.romaji || t?.native || '').trim();
+          const baseT = pickTitle(m.title);
+          if (baseT && !universeBaseTitle) universeBaseTitle = normalizeUniverseTitle(baseT);
+          const edges = Array.isArray(m.relations?.edges) ? m.relations.edges : [];
+          for (const e of edges) {
+            const rt = String(e.relationType || '');
+            const node = e.node;
+            if (!node || /^(CHARACTER|OTHER)$/i.test(rt) || String(node.format || '').toUpperCase() === 'MUSIC') continue;
+            const isM = node.type === 'MANGA';
+            const isLn = isM && node.format === 'NOVEL';
+            const entryType = isLn ? 'ranobe' : (isM ? 'manga' : 'anime');
+            const nodeMal = node.idMal ? String(node.idMal) : '';
+            const useId = nodeMal || String(node.id);
+            addEntry({
+              entryType,
+              id: useId,
+              title: pickTitle(node.title),
+              year: safeYear(node.startDate?.year),
+              kind: String(node.format || entryType),
+              relation: relationRu(rt),
+              coverUrl: node.coverImage?.large || '',
+              url: node.siteUrl || '',
+              source: nodeMal ? 'shikimori' : 'anilist',
+              sourceId: isM ? `manga:${useId}` : (nodeMal ? `mal:${nodeMal}` : String(node.id)),
+            });
+          }
+        }
+      }
+    }
+
+    const typePriority = (e) => {
+      if (e.entryType === 'anime') {
+        const k = String(e.kind || '').toLowerCase();
+        if (/tv|сериал/i.test(k) && !/спец|special/i.test(k)) return 1;
+        if (/movie|фильм/i.test(k)) return 2;
+        if (/ova|ona/i.test(k)) return 3;
+        return 4;
+      }
+      if (e.entryType === 'manga') return 5;
+      if (e.entryType === 'ranobe') return 6;
+      return 7;
+    };
+
+    const clickedKey = `${startIsRanobe ? 'ranobe' : (startIsManga ? 'manga' : 'anime')}:${malId || startId}`;
+    let entries = [...entriesMap.values()];
+    if (entries.length > 30) {
+      entries.sort((a, b) => {
+        const aClicked = `${a.entryType}:${a.id}` === clickedKey ? -1 : 0;
+        const bClicked = `${b.entryType}:${b.id}` === clickedKey ? -1 : 0;
+        if (aClicked !== bClicked) return aClicked - bClicked;
+        const pDiff = typePriority(a) - typePriority(b);
+        if (pDiff !== 0) return pDiff;
+        return (a.year || 9999) - (b.year || 9999);
+      });
+      entries = entries.slice(0, 30);
+    }
+
+    const groupSort = (e) => {
+      if (e.entryType === 'anime') return 1;
+      if (e.entryType === 'manga') return 2;
+      if (e.entryType === 'ranobe') return 3;
+      return 4;
+    };
+    entries.sort((a, b) => {
+      const gDiff = groupSort(a) - groupSort(b);
+      if (gDiff !== 0) return gDiff;
+      const yDiff = (a.year || 9999) - (b.year || 9999);
+      if (yDiff !== 0) return yDiff;
+      return a.title.localeCompare(b.title, 'ru');
+    });
+    entries.forEach((e, idx) => {
+      e.order = idx + 1;
+      e.role = e.relation || kindLabelForEntry(e.entryType, e.kind);
+    });
+
+    return {
+      universeName: universeBaseTitle || String(ref.title || 'Вселенная').trim(),
+      entries,
+    };
   },
 
   async fetchAniListByMal(malId, isManga) {
@@ -1922,9 +2441,21 @@ const MetadataProviders = {
     const imdbScore = Number(m.imdbRating);
     if (Number.isFinite(imdbScore) && imdbScore > 0) ratings['Rating IMDB'] = imdbScore;
     const runtimeMatch = String(m.runtime || '').match(/\d+/);
-    const totalProgress = actualSeries && Array.isArray(m.videos)
-      ? m.videos.filter((v) => Number(v.season) > 0).length || null
-      : null;
+    let seasons = [];
+    let totalProgress = null;
+    if (actualSeries && Array.isArray(m.videos)) {
+      const bySeason = new Map();
+      for (const v of m.videos) {
+        const sNum = Number(v?.season);
+        if (!Number.isFinite(sNum) || sNum <= 0) continue;
+        bySeason.set(sNum, (bySeason.get(sNum) || 0) + 1);
+      }
+      seasons = [...bySeason.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([season, count]) => ({ season, watched: 0, total: count }));
+      const sum = seasons.reduce((acc, s) => acc + s.total, 0);
+      totalProgress = sum > 0 ? sum : null;
+    }
     const trailerSource = Array.isArray(m.trailers) && m.trailers[0]?.source
       ? `https://www.youtube.com/watch?v=${m.trailers[0].source}`
       : '';
@@ -1940,6 +2471,7 @@ const MetadataProviders = {
       platforms: [],
       runtime: runtimeMatch ? Number(runtimeMatch[0]) : null,
       totalProgress,
+      seasons,
       ratings,
       description,
       coverCandidates,
@@ -2213,6 +2745,12 @@ class LibraryIndex {
     const lastPlayedDate = parseDateValue(fm['Last Played']);
     const logDates = toArray(fm.Log).map((d) => parseDateValue(d)).filter((d) => d.iso);
     const collections = toArray(fm['Подборки']);
+    const universe = String(fm['Вселенная'] || fm['Франшиза'] || '').trim();
+    const universeRole = String(fm['Связь'] || '').trim();
+    const universeOrder = fm['Порядок'] !== undefined && fm['Порядок'] !== null && fm['Порядок'] !== '' && Number.isFinite(Number(fm['Порядок']))
+      ? Number(fm['Порядок'])
+      : null;
+    const seasons = parseSeasons(fm['Сезоны']);
     const favorite = fm['Любимое'] === true || fm['Любимое'] === 'true';
     const complete = fm.Complete === true || fm.Complete === 'true';
     const runtime = parseRuntimeMinutes(fm.Runtime);
@@ -2240,7 +2778,7 @@ class LibraryIndex {
     if (gallery[0]) addFallback(gallery[0]);
     const history = parseHistoryEntries(fm['История Library']);
 
-    const searchText = [title, file.basename, ...aliases, ...creators, ...genres, ...collections].join(' ').toLowerCase();
+    const searchText = [title, file.basename, ...aliases, ...creators, ...genres, ...collections, universe, universeRole].join(' ').toLowerCase();
 
     return {
       path: file.path,
@@ -2256,6 +2794,7 @@ class LibraryIndex {
       status,
       statusGroup,
       progress,
+      seasons,
       rewatches,
       myRating,
       externalRating: ext.best,
@@ -2272,6 +2811,9 @@ class LibraryIndex {
       logDates,
       collections,
       customCollections: [],
+      universe,
+      universeRole,
+      universeOrder,
       favorite,
       complete,
       runtime,
@@ -2355,6 +2897,273 @@ class LibraryIndex {
       base.push(currentStatus);
     }
     return base;
+  }
+
+  findBySourceId(sourceId) {
+    const clean = String(sourceId || '').trim();
+    if (!clean) return null;
+    return this.items.find((i) => i.sourceId === clean) || null;
+  }
+
+  getSavedUniverses() {
+    if (!Array.isArray(this.plugin.settings.universes)) this.plugin.settings.universes = [];
+    return this.plugin.settings.universes;
+  }
+
+  getSavedUniverse(name) {
+    const clean = String(name || '').trim();
+    if (!clean) return null;
+    return this.getSavedUniverses().find((u) => u && String(u.name || '').trim() === clean) || null;
+  }
+
+  async saveUniverseRecord({ name, coverUrl = '', entries = [] }) {
+    const clean = String(name || '').trim();
+    if (!clean) return null;
+    const list = this.getSavedUniverses();
+    const existing = list.find((u) => u && String(u.name || '').trim() === clean);
+    const normalizedEntries = (Array.isArray(entries) ? entries : []).map((e, idx) => ({
+      entryType: e.entryType || 'anime',
+      id: String(e.id || ''),
+      title: String(e.title || '').trim(),
+      year: e.year || null,
+      kind: String(e.kind || ''),
+      relation: String(e.relation || ''),
+      role: String(e.role || e.relation || ''),
+      order: e.order !== undefined ? e.order : (idx + 1),
+      coverUrl: String(e.coverUrl || ''),
+      url: String(e.url || ''),
+      source: String(e.source || 'shikimori'),
+      sourceId: String(e.sourceId || ''),
+    })).filter((e) => e.id && e.title);
+
+    if (existing) {
+      if (coverUrl && !existing.coverUrl) existing.coverUrl = coverUrl;
+      if (normalizedEntries.length) {
+        const byKey = new Map((existing.entries || []).map((x) => [`${x.entryType}:${x.id}`, x]));
+        for (const ne of normalizedEntries) {
+          byKey.set(`${ne.entryType}:${ne.id}`, { ...(byKey.get(`${ne.entryType}:${ne.id}`) || {}), ...ne });
+        }
+        existing.entries = [...byKey.values()];
+      }
+      await this.plugin.saveSettings();
+      return existing;
+    }
+
+    const record = {
+      name: clean,
+      coverUrl: String(coverUrl || normalizedEntries.find((e) => e.coverUrl && e.entryType === 'anime')?.coverUrl || normalizedEntries.find((e) => e.coverUrl)?.coverUrl || ''),
+      addedAt: new Date().toISOString(),
+      entries: normalizedEntries,
+    };
+    list.push(record);
+    await this.plugin.saveSettings();
+    return record;
+  }
+
+  async deleteUniverseRecord(name, clearFrontmatter = true) {
+    const clean = String(name || '').trim();
+    if (!clean) return;
+    this.plugin.settings.universes = this.getSavedUniverses().filter((u) => String(u?.name || '').trim() !== clean);
+    await this.plugin.saveSettings();
+    if (clearFrontmatter) {
+      const affected = this.items.filter((i) => i.universe === clean);
+      for (const it of affected) {
+        await this.app.fileManager.processFrontMatter(it.file, (fm) => {
+          delete fm['Вселенная'];
+          delete fm['Франшиза'];
+          delete fm['Связь'];
+          delete fm['Порядок'];
+        });
+      }
+      this.rebuildAll();
+    }
+  }
+
+  getAllUniverses() {
+    const set = new Set();
+    for (const u of this.getSavedUniverses()) {
+      if (u?.name) set.add(String(u.name).trim());
+    }
+    for (const i of this.items) {
+      if (i.universe) set.add(i.universe);
+    }
+    return [...set].sort((a, b) => a.localeCompare(b, 'ru'));
+  }
+
+  getUniverseItems(universeName) {
+    const clean = String(universeName || '').trim();
+    if (!clean) return [];
+    const saved = this.getSavedUniverse(clean);
+    const { trackedItems } = splitUniverseEntries(clean, this.items, saved?.entries || []);
+    const catRank = (tv) => {
+      if (tv === 'Anime') return 1;
+      if (tv === 'Series') return 2;
+      if (tv === 'Movie') return 3;
+      if (tv === 'Comic') return 4;
+      if (tv === 'Book') return 5;
+      if (tv === 'Game') return 6;
+      return 7;
+    };
+    return trackedItems.sort((a, b) => {
+      const cDiff = catRank(a.category?.typeValue) - catRank(b.category?.typeValue);
+      if (cDiff !== 0) return cDiff;
+      if (a.universeOrder !== null && b.universeOrder !== null && a.universeOrder !== b.universeOrder) {
+        return a.universeOrder - b.universeOrder;
+      }
+      const yDiff = (a.year || 9999) - (b.year || 9999);
+      if (yDiff !== 0) return yDiff;
+      return a.title.localeCompare(b.title, 'ru');
+    });
+  }
+
+  resolveCategoryForUniverseEntry(entry) {
+    const cats = this.categories;
+    if (entry?.entryType === 'anime') return cats.find((c) => c.contentType === 'anime') || cats[0];
+    if (entry?.entryType === 'ranobe') return cats.find((c) => c.contentType === 'book') || cats.find((c) => c.contentType === 'comic') || cats[0];
+    return cats.find((c) => c.contentType === 'comic') || cats[0];
+  }
+
+  async addUniverseEntryToLibrary(universeName, entry, chosenStatus) {
+    const cleanName = String(universeName || '').trim();
+    const cat = this.resolveCategoryForUniverseEntry(entry);
+    const existing = this.findBySourceId(entry.sourceId);
+    if (existing) {
+      await this.setItemUniverse(existing, cleanName, entry.role || entry.relation || '', entry.order ?? null);
+      if (chosenStatus && chosenStatus !== existing.status) {
+        return this.updateStatus(existing, chosenStatus);
+      }
+      return this.getItem(existing.path) || existing;
+    }
+
+    let details = null;
+    try {
+      if (entry.source === 'shikimori') {
+        details = await MetadataProviders.fetchShikimoriDetails(entry.id, entry.entryType !== 'anime', {
+          skipAniList: false,
+          isRanobe: entry.entryType === 'ranobe',
+        });
+      } else if (entry.source === 'anilist') {
+        details = await MetadataProviders.fetchAniListDetails(entry.id, entry.entryType !== 'anime');
+      }
+    } catch (err) {
+      console.warn('fg-library: addUniverseEntryToLibrary fetch failed', entry, err);
+    }
+
+    const draft = {
+      title: entry.title,
+      aliases: [],
+      status: chosenStatus || pickDefaultStatus(cat.typeValue),
+      year: entry.year || '',
+      creators: [],
+      cast: [],
+      country: [],
+      platforms: [],
+      genres: [],
+      runtime: null,
+      totalProgress: null,
+      seasons: [],
+      ratings: {},
+      url: entry.url || '',
+      projectLinks: entry.url ? [entry.url] : [],
+      coverUrl: entry.coverUrl || '',
+      coverCandidates: entry.coverUrl ? [entry.coverUrl] : [],
+      gallery: [],
+      trailer: '',
+      source: entry.source || 'shikimori',
+      sourceId: entry.sourceId || '',
+      description: '',
+      ...(details || {}),
+      universe: cleanName,
+      universeRole: entry.role || entry.relation || '',
+      universeOrder: entry.order ?? null,
+    };
+    if (!draft.title) draft.title = entry.title;
+    if (!draft.coverUrl && draft.coverCandidates?.length) draft.coverUrl = draft.coverCandidates[0];
+    else if (!draft.coverUrl && entry.coverUrl) draft.coverUrl = entry.coverUrl;
+    draft.status = chosenStatus || pickDefaultStatus(cat.typeValue);
+    return this.createTitleNote(cat, draft);
+  }
+
+  async setItemUniverse(item, universeName, role = '', order = null) {
+    const file = this.app.vault.getAbstractFileByPath(item.path);
+    if (!(file instanceof TFile)) return null;
+    const clean = String(universeName || '').trim();
+    let nextFm = null;
+    await this.app.fileManager.processFrontMatter(file, (fm) => {
+      if (clean) {
+        fm['Вселенная'] = clean;
+        if (role) fm['Связь'] = String(role).trim();
+        if (order !== null && order !== undefined && Number.isFinite(Number(order))) {
+          fm['Порядок'] = Number(order);
+        }
+      } else {
+        delete fm['Вселенная'];
+        delete fm['Франшиза'];
+        delete fm['Связь'];
+        delete fm['Порядок'];
+      }
+      nextFm = { ...fm };
+    });
+    this.refreshItemSync(file, nextFm);
+    return this.getItem(file.path) || item;
+  }
+
+  async renameUniverse(oldName, newName) {
+    const clean = String(newName || '').trim();
+    if (!clean || clean === oldName) return;
+    const saved = this.getSavedUniverse(oldName);
+    if (saved) {
+      saved.name = clean;
+      await this.plugin.saveSettings();
+    }
+    const affected = this.items.filter((i) => i.universe === oldName);
+    for (const it of affected) {
+      await this.app.fileManager.processFrontMatter(it.file, (fm) => {
+        fm['Вселенная'] = clean;
+        if (fm['Франшиза']) delete fm['Франшиза'];
+      });
+    }
+    this.rebuildAll();
+  }
+
+  async updateSeasons(item, nextSeasonsRaw) {
+    const file = this.app.vault.getAbstractFileByPath(item.path);
+    if (!(file instanceof TFile)) return null;
+    const nextSeasons = (Array.isArray(nextSeasonsRaw) ? nextSeasonsRaw : [])
+      .filter((s) => s && Number(s.season) > 0)
+      .map((s) => {
+        const season = Number(s.season);
+        const total = Math.max(0, Number(s.total) || 0);
+        const watched = Math.max(0, total > 0 ? Math.min(total, Number(s.watched) || 0) : (Number(s.watched) || 0));
+        return { season, watched, total };
+      })
+      .sort((a, b) => a.season - b.season);
+
+    const summary = sumSeasonsProgress(nextSeasons);
+    let nextFm = null;
+    let autoStatus = '';
+    await this.app.fileManager.processFrontMatter(file, (fm) => {
+      if (nextSeasons.length) {
+        fm['Сезоны'] = formatSeasons(nextSeasons);
+        fm.Progress = summary.total > 0 ? `${summary.watched}/${summary.total}` : String(summary.watched);
+        const curGroup = getStatusGroup(fm['Статус']);
+        if (summary.total > 0 && summary.watched >= summary.total && curGroup !== 'completed') {
+          const targetStatus = DEFAULT_COMPLETED_STATUS[item.category.typeValue] || 'Просмотрено';
+          applyStatusTransitionToFm(fm, targetStatus, { statusSet: this.statusSet });
+          autoStatus = targetStatus;
+        } else if (summary.watched > 0 && curGroup === 'planned') {
+          const targetStatus = item.category.typeValue === 'Comic' ? 'Читаю' : 'Смотрю';
+          applyStatusTransitionToFm(fm, targetStatus, { statusSet: this.statusSet });
+          autoStatus = targetStatus;
+        }
+      } else {
+        delete fm['Сезоны'];
+      }
+      nextFm = { ...fm };
+    });
+    if (autoStatus) this.statusSet.add(autoStatus);
+    this.refreshItemSync(file, nextFm);
+    return this.getItem(file.path) || item;
   }
 
   // ---- Safe mutations via processFrontMatter ----
@@ -2834,6 +3643,16 @@ class LibraryIndex {
       if (supportsProgress(category) && draft.totalProgress && Number(draft.totalProgress) > 0) {
         fm.Progress = `0/${Number(draft.totalProgress)}`;
       }
+      if (Array.isArray(draft.seasons) && draft.seasons.length) {
+        fm['Сезоны'] = formatSeasons(draft.seasons);
+        const sum = sumSeasonsProgress(draft.seasons);
+        if (sum.total > 0) fm.Progress = `${sum.watched}/${sum.total}`;
+      }
+      if (draft.universe) fm['Вселенная'] = String(draft.universe).trim();
+      if (draft.universeRole) fm['Связь'] = String(draft.universeRole).trim();
+      if (draft.universeOrder !== undefined && draft.universeOrder !== null && Number.isFinite(Number(draft.universeOrder))) {
+        fm['Порядок'] = Number(draft.universeOrder);
+      }
       if (draft.source) fm.Source = String(draft.source);
       if (draft.sourceId) fm['Source ID'] = String(draft.sourceId);
       if (coverValue) fm[coverProp] = coverValue;
@@ -2993,6 +3812,23 @@ function applyMetadataMergeToFm(fm, fetched, { coverProp = 'Cover', coverWikiLin
   if (allowProgress && fetched.totalProgress && Number(fetched.totalProgress) > 0 && isEmptyFmVal(fm.Progress)) {
     fm.Progress = `0/${Number(fetched.totalProgress)}`;
     changed.push('прогресс');
+  }
+  if (Array.isArray(fetched.seasons) && fetched.seasons.length) {
+    const prevRaw = formatSeasons(parseSeasons(fm['Сезоны']));
+    const merged = mergeSeasons(fm['Сезоны'], fetched.seasons);
+    const nextRaw = formatSeasons(merged);
+    if (JSON.stringify(prevRaw) !== JSON.stringify(nextRaw)) {
+      fm['Сезоны'] = nextRaw;
+      changed.push('сезоны');
+      const sum = sumSeasonsProgress(merged);
+      if (allowProgress && sum.total > 0) {
+        const curProg = parseProgress(fm.Progress);
+        if (curProg.current === null || (curProg.total === null || sum.total > curProg.total)) {
+          const curVal = curProg.current !== null && curProg.current > 0 ? curProg.current : sum.watched;
+          fm.Progress = `${Math.min(curVal, sum.total)}/${sum.total}`;
+        }
+      }
+    }
   }
   if (fetched.ratings && typeof fetched.ratings === 'object') {
     for (const [k, v] of Object.entries(fetched.ratings)) {
@@ -3166,6 +4002,7 @@ class FgLibraryView extends ItemView {
       sortKey: 'dateAdded', // dateAdded | myRating | externalRating | year | title | progress
       sortAsc: false,
       viewMode: 'grid', // grid | table
+      groupUniverses: true,
     };
 
     this.statsYear = ''; // '' = all time, or '2026', '2025', ...
@@ -4335,6 +5172,34 @@ class FgLibraryView extends ItemView {
     this.renderCatalogResults();
   }
 
+  getVisibleEmptyUniverses() {
+    if (!this.filters.groupUniverses || this.filters.viewMode !== 'grid') return [];
+    const f = this.filters;
+    const hasTrackedOnlyFilter = Boolean(
+      f.status || f.genre || f.yearFrom || f.yearTo ||
+      f.minRating || f.myRatingMode || f.collection || f.finishedYear
+    );
+    if (hasTrackedOnlyFilter) return [];
+    const q = f.query.trim().toLowerCase();
+    const out = [];
+    for (const u of this.index.getSavedUniverses()) {
+      const name = String(u?.name || '').trim();
+      if (!name) continue;
+      const entries = Array.isArray(u.entries) ? u.entries : [];
+      if (f.cat) {
+        const matchesCat = entries.some((e) => this.index.resolveCategoryForUniverseEntry(e)?.typeValue === f.cat);
+        if (!matchesCat) continue;
+      }
+      if (q) {
+        const hay = [name, ...entries.map((e) => e.title)].join(' ').toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      const { trackedItems } = splitUniverseEntries(name, this.currentFiltered, entries);
+      if (trackedItems.length === 0) out.push(u);
+    }
+    return out;
+  }
+
   renderCatalogResults() {
     if (!this.catalogMetaEl || !this.catalogResultsEl) return;
     if (this.observer) {
@@ -4343,9 +5208,11 @@ class FgLibraryView extends ItemView {
     }
 
     this.currentFiltered = this.getFilteredItems();
+    const emptyUniverses = this.getVisibleEmptyUniverses();
 
     this.catalogMetaEl.innerHTML = '';
-    el(this.catalogMetaEl, 'span', '', `Найдено: ${this.currentFiltered.length}`);
+    const foundTotal = this.currentFiltered.length + emptyUniverses.length;
+    el(this.catalogMetaEl, 'span', '', `Найдено: ${foundTotal}`);
 
     const hasActiveFilter = Boolean(
       this.filters.status || this.filters.genre || this.filters.yearFrom || this.filters.yearTo ||
@@ -4355,6 +5222,20 @@ class FgLibraryView extends ItemView {
       const reset = el(this.catalogMetaEl, 'button', 'fgl-btn', 'Сбросить');
       reset.type = 'button';
       reset.addEventListener('click', () => this.openCatalogWith({ cat: this.filters.cat, status: '' }));
+    }
+
+    const hasAnyUniverse = this.index.items.some((i) => i.universe) || this.index.getSavedUniverses().length > 0;
+    if (hasAnyUniverse && this.filters.viewMode === 'grid') {
+      const uniToggle = el(this.catalogMetaEl, 'button', `fgl-btn fgl-uni-toggle ${this.filters.groupUniverses ? 'is-active' : ''}`);
+      uniToggle.type = 'button';
+      uniToggle.title = this.filters.groupUniverses ? 'Показывать вселенные одной карточкой' : 'Показывать все части по отдельности';
+      iconSpan(uniToggle, 'layers');
+      el(uniToggle, 'span', '', 'Вселенные');
+      uniToggle.addEventListener('click', () => {
+        this.filters.groupUniverses = !this.filters.groupUniverses;
+        this.renderedLimit = PAGE_SIZE_GRID;
+        this.renderCatalogResults();
+      });
     }
 
     const vt = el(this.catalogMetaEl, 'div', 'fgl-view-toggle');
@@ -4378,29 +5259,531 @@ class FgLibraryView extends ItemView {
     });
 
     this.catalogResultsEl.innerHTML = '';
-    if (!this.currentFiltered.length) {
+    if (!this.currentFiltered.length && !emptyUniverses.length) {
       el(this.catalogResultsEl, 'div', 'fgl-empty', 'По выбранным фильтрам ничего не найдено.');
       return;
     }
 
     if (this.filters.viewMode === 'table') this.renderCatalogTable(this.catalogResultsEl);
-    else this.renderCatalogGrid(this.catalogResultsEl);
+    else this.renderCatalogGrid(this.catalogResultsEl, emptyUniverses);
   }
 
-  renderCatalogGrid(container = this.mainEl) {
+  renderCatalogGrid(container = this.mainEl, emptyUniverses = []) {
     const isWide = this.filters.cat === 'Material';
     const grid = el(container, 'div', `fgl-grid ${isWide ? 'is-wide' : ''}`);
-    const slice = this.currentFiltered.slice(0, this.renderedLimit);
-    for (const item of slice) {
-      this.renderPosterCard(grid, item);
+
+    const displayEntries = [];
+    if (this.filters.groupUniverses) {
+      const savedByName = new Map();
+      const sourceIdToUniverse = new Map();
+      for (const u of this.index.getSavedUniverses()) {
+        const uname = String(u?.name || '').trim();
+        if (!uname) continue;
+        savedByName.set(uname, u);
+        for (const e of (Array.isArray(u.entries) ? u.entries : [])) {
+          if (e?.sourceId) sourceIdToUniverse.set(String(e.sourceId).trim(), uname);
+        }
+      }
+      const totalByUniverse = new Map();
+      for (const it of this.index.items) {
+        const uName = it.universe || (it.sourceId ? sourceIdToUniverse.get(it.sourceId) : '');
+        if (uName) totalByUniverse.set(uName, (totalByUniverse.get(uName) || 0) + 1);
+      }
+
+      const resolveUniverseForItem = (it) => {
+        if (it.universe && (savedByName.has(it.universe) || (totalByUniverse.get(it.universe) || 0) >= 2)) {
+          return it.universe;
+        }
+        const bySrc = it.sourceId ? sourceIdToUniverse.get(it.sourceId) : '';
+        if (bySrc && savedByName.has(bySrc)) return bySrc;
+        return '';
+      };
+
+      const seenUniverses = new Set();
+      const matchedByUniverse = new Map();
+      for (const it of this.currentFiltered) {
+        const uName = resolveUniverseForItem(it);
+        if (uName) {
+          if (!matchedByUniverse.has(uName)) matchedByUniverse.set(uName, []);
+          matchedByUniverse.get(uName).push(it);
+        }
+      }
+
+      for (const item of this.currentFiltered) {
+        const uName = resolveUniverseForItem(item);
+        if (uName) {
+          if (seenUniverses.has(uName)) continue;
+          seenUniverses.add(uName);
+          const savedRecord = savedByName.get(uName) || null;
+          const allItems = this.index.getUniverseItems(uName);
+          const matchedItems = matchedByUniverse.get(uName) || [item];
+          const leadItem = allItems.find((x) => x.coverUrl && x.category?.typeValue === 'Anime')
+            || allItems.find((x) => x.coverUrl)
+            || matchedItems[0]
+            || allItems[0]
+            || null;
+          displayEntries.push({
+            kind: 'universe',
+            universe: uName,
+            savedRecord,
+            matchedItems,
+            allItems,
+            leadItem,
+          });
+        } else {
+          displayEntries.push({ kind: 'item', item });
+        }
+      }
+
+      // Include saved universes that currently have 0 tracked notes in the library
+      for (const u of emptyUniverses) {
+        const uName = String(u?.name || '').trim();
+        if (!uName || seenUniverses.has(uName)) continue;
+        seenUniverses.add(uName);
+        displayEntries.push({
+          kind: 'universe',
+          universe: uName,
+          savedRecord: u,
+          matchedItems: [],
+          allItems: this.index.getUniverseItems(uName),
+          leadItem: null,
+        });
+      }
+    } else {
+      for (const item of this.currentFiltered) displayEntries.push({ kind: 'item', item });
     }
+
+    const renderEntry = (entry) => {
+      if (entry.kind === 'universe') this.renderUniverseCard(grid, entry);
+      else this.renderPosterCard(grid, entry.item);
+    };
+
+    const slice = displayEntries.slice(0, this.renderedLimit);
+    for (const entry of slice) renderEntry(entry);
     this.attachInfiniteScroll(() => {
-      const next = this.currentFiltered.slice(this.renderedLimit, this.renderedLimit + PAGE_SIZE_GRID);
+      const next = displayEntries.slice(this.renderedLimit, this.renderedLimit + PAGE_SIZE_GRID);
       if (!next.length) return false;
-      for (const item of next) this.renderPosterCard(grid, item);
+      for (const entry of next) renderEntry(entry);
       this.renderedLimit += next.length;
-      return this.renderedLimit < this.currentFiltered.length;
+      return this.renderedLimit < displayEntries.length;
     }, container);
+  }
+
+  renderUniverseCard(parent, entry) {
+    const { universe, savedRecord, allItems, leadItem } = entry;
+    const card = el(parent, 'div', 'fgl-card is-universe');
+    card.addEventListener('click', () => this.openUniverseModal(universe));
+
+    const poster = el(card, 'div', 'fgl-card-poster');
+    if (leadItem) {
+      renderCoverBox(poster, leadItem);
+    } else if (savedRecord?.coverUrl) {
+      const img = el(poster, 'img');
+      img.src = savedRecord.coverUrl;
+      img.alt = universe;
+      img.loading = 'lazy';
+      img.addEventListener('error', () => {
+        img.remove();
+        el(poster, 'div', 'fgl-cover-fallback', universe.slice(0, 2).toUpperCase());
+      });
+    } else {
+      el(poster, 'div', 'fgl-cover-fallback', universe.slice(0, 2).toUpperCase());
+    }
+
+    const { trackedItems, unselectedEntries } = splitUniverseEntries(universe, allItems, savedRecord?.entries || []);
+    const trackedCount = trackedItems.length;
+    const totalInUniverse = trackedCount + unselectedEntries.length;
+    const doneCount = trackedItems.filter((i) => i.statusGroup === 'completed').length;
+    const activeCount = trackedItems.filter((i) => i.statusGroup === 'active').length;
+    const hasFav = trackedItems.some((i) => i.favorite);
+    const ratings = trackedItems.map((i) => i.myRating ?? i.externalRating).filter((v) => typeof v === 'number' && v > 0);
+    const avgRating = ratings.length ? (Math.round((ratings.reduce((a, b) => a + b, 0) / ratings.length) * 10) / 10) : null;
+
+    const top = el(poster, 'div', 'fgl-card-top-badges');
+    const countBadge = el(top, 'div', 'fgl-uni-count-badge');
+    iconSpan(countBadge, 'layers');
+    el(countBadge, 'span', '', savedRecord ? `${trackedCount}/${totalInUniverse}` : `${totalInUniverse}`);
+
+    if (avgRating !== null || hasFav) {
+      const topRight = el(top, 'div', 'fgl-card-top-right');
+      if (avgRating !== null) el(topRight, 'div', 'fgl-rating-badge is-ext', `★ ${avgRating}`);
+      if (hasFav) el(topRight, 'div', 'fgl-fav-dot', '♥');
+    }
+
+    const bottom = el(poster, 'div', 'fgl-card-bottom-bar');
+    if (trackedCount === 0) {
+      el(bottom, 'span', 'fgl-status-chip is-planned', 'Вселенная');
+      el(bottom, 'span', 'fgl-prog-chip', `0/${totalInUniverse}`);
+    } else if (doneCount === totalInUniverse && totalInUniverse > 0) {
+      el(bottom, 'span', 'fgl-status-chip is-completed', 'Завершено');
+      el(bottom, 'span', 'fgl-prog-chip', `${doneCount}/${totalInUniverse}`);
+    } else if (activeCount > 0) {
+      el(bottom, 'span', 'fgl-status-chip is-active', 'Смотрю');
+      el(bottom, 'span', 'fgl-prog-chip', `${doneCount}/${trackedCount}`);
+    } else {
+      el(bottom, 'span', 'fgl-status-chip is-planned', 'Вселенная');
+      el(bottom, 'span', 'fgl-prog-chip', `${doneCount}/${trackedCount}`);
+    }
+
+    if (trackedCount > 0 && doneCount > 0 && doneCount < totalInUniverse) {
+      const strip = el(poster, 'div', 'fgl-poster-prog');
+      const fill = el(strip, 'div', 'fgl-poster-prog-fill');
+      fill.style.width = `${Math.round((doneCount / totalInUniverse) * 100)}%`;
+    }
+
+    el(card, 'div', 'fgl-card-title', universe);
+    return card;
+  }
+
+  openUniverseModal(universeName) {
+    const cleanName = String(universeName || '').trim();
+    if (!cleanName) return;
+    this.closeOverlay();
+
+    const overlay = el(this.rootEl, 'div', 'fgl-overlay');
+    this.overlayEl = overlay;
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay) {
+        this.closeOverlay();
+        this.renderMain(true);
+      }
+    });
+
+    const modal = el(overlay, 'div', 'fgl-detail fgl-universe-modal');
+
+    const catOrder = ['Anime', 'Series', 'Movie', 'Comic', 'Book', 'Game', 'Material'];
+    const catRank = (tv) => {
+      const idx = catOrder.indexOf(tv);
+      return idx >= 0 ? idx : 99;
+    };
+
+    const renderContent = () => {
+      modal.innerHTML = '';
+      const savedRecord = this.index.getSavedUniverse(cleanName);
+      const savedEntries = Array.isArray(savedRecord?.entries) ? savedRecord.entries : [];
+      const { trackedItems, unselectedEntries } = splitUniverseEntries(cleanName, this.index.items, savedEntries);
+
+      if (!savedRecord && !trackedItems.length) {
+        this.closeOverlay();
+        this.renderMain(true);
+        return;
+      }
+
+      const closeBtn = el(modal, 'button', 'fgl-detail-close');
+      setIcon(closeBtn, 'x');
+      closeBtn.addEventListener('click', () => {
+        this.closeOverlay();
+        this.renderMain(true);
+      });
+
+      const leadItem = trackedItems.find((x) => x.coverUrl && x.category?.typeValue === 'Anime')
+        || trackedItems.find((x) => x.coverUrl)
+        || trackedItems[0]
+        || null;
+      const fallbackCover = savedRecord?.coverUrl
+        || savedEntries.find((e) => e.coverUrl && e.entryType === 'anime')?.coverUrl
+        || savedEntries.find((e) => e.coverUrl)?.coverUrl
+        || '';
+
+      const totalParts = trackedItems.length + unselectedEntries.length;
+      const doneCount = trackedItems.filter((i) => i.statusGroup === 'completed').length;
+      const myRatings = trackedItems.map((i) => i.myRating).filter((v) => v !== null);
+      const extRatings = trackedItems.map((i) => i.externalRating).filter((v) => v !== null);
+      const avgMy = myRatings.length ? (Math.round((myRatings.reduce((a, b) => a + b, 0) / myRatings.length) * 10) / 10) : null;
+      const avgExt = extRatings.length ? (Math.round((extRatings.reduce((a, b) => a + b, 0) / extRatings.length) * 10) / 10) : null;
+
+      // Header hero
+      const hero = el(modal, 'div', 'fgl-detail-hero fgl-uni-hero');
+      const bgSrc = leadItem?.gallery?.[0] || leadItem?.coverUrl || fallbackCover;
+      if (bgSrc) {
+        const bg = el(hero, 'img', 'fgl-detail-backdrop');
+        bg.src = bgSrc;
+        bg.alt = '';
+        bg.addEventListener('error', () => bg.remove());
+      }
+      el(hero, 'div', 'fgl-detail-backdrop-grad');
+
+      const inner = el(hero, 'div', 'fgl-detail-hero-inner');
+      const posterWrap = el(inner, 'div', 'fgl-detail-poster fgl-uni-poster');
+      if (leadItem) {
+        renderCoverBox(posterWrap, leadItem);
+      } else if (fallbackCover) {
+        const pImg = el(posterWrap, 'img');
+        pImg.src = fallbackCover;
+        pImg.alt = cleanName;
+        pImg.addEventListener('error', () => {
+          pImg.remove();
+          el(posterWrap, 'div', 'fgl-cover-fallback', cleanName.slice(0, 2).toUpperCase());
+        });
+      } else {
+        el(posterWrap, 'div', 'fgl-cover-fallback', cleanName.slice(0, 2).toUpperCase());
+      }
+
+      const head = el(inner, 'div', 'fgl-detail-head');
+      const kicker = el(head, 'div', 'fgl-detail-kicker');
+      el(kicker, 'span', 'fgl-detail-cat', 'Вселенная');
+      el(kicker, 'span', '', `В библиотеке: ${trackedItems.length} из ${totalParts}`);
+      if (doneCount > 0) el(kicker, 'span', '', `· Завершено: ${doneCount}`);
+
+      const titleRow = el(head, 'div', 'fgl-uni-title-row');
+      el(titleRow, 'h1', 'fgl-detail-title', cleanName);
+      const renBtn = el(titleRow, 'button', 'fgl-btn fgl-uni-rename-btn');
+      renBtn.type = 'button';
+      renBtn.title = 'Переименовать вселенную';
+      setIcon(renBtn, 'pencil');
+      renBtn.addEventListener('click', () => {
+        this.openPromptModal('Переименовать вселенную', 'Новое название', cleanName, async (next) => {
+          const nn = String(next || '').trim();
+          if (!nn || nn === cleanName) return;
+          await this.index.renameUniverse(cleanName, nn);
+          this.renderMain(true);
+          this.openUniverseModal(nn);
+        });
+      });
+      const delUniBtn = el(titleRow, 'button', 'fgl-btn is-danger fgl-uni-rename-btn');
+      delUniBtn.type = 'button';
+      delUniBtn.title = 'Удалить карточку вселенной (заметки в библиотеке останутся)';
+      setIcon(delUniBtn, 'trash-2');
+      delUniBtn.addEventListener('click', async () => {
+        if (!confirm(`Удалить карточку вселенной «${cleanName}»? Добавленные заметки в библиотеке НЕ удалятся.`)) return;
+        await this.index.deleteUniverseRecord(cleanName, true);
+        this.closeOverlay();
+        this.renderMain(true);
+        new Notice(`Вселенная «${cleanName}» удалена.`);
+      });
+
+      const statsRow = el(head, 'div', 'fgl-detail-ratings');
+      if (avgMy !== null) {
+        const c = el(statsRow, 'div', 'fgl-ext-chip');
+        el(c, 'span', 'fgl-ext-chip-label', 'Моя ср.');
+        el(c, 'span', 'fgl-ext-chip-val', `★ ${avgMy}/10`);
+      }
+      if (avgExt !== null) {
+        const c = el(statsRow, 'div', 'fgl-ext-chip');
+        el(c, 'span', 'fgl-ext-chip-label', 'Внешняя ср.');
+        el(c, 'span', 'fgl-ext-chip-val', `★ ${avgExt}`);
+      }
+
+      const pct = totalParts > 0 ? Math.round((doneCount / totalParts) * 100) : 0;
+      const pWrap = el(head, 'div', 'fgl-uni-progress-wrap');
+      const pBar = el(pWrap, 'div', 'fgl-uni-progress-bar');
+      const pFill = el(pBar, 'div', 'fgl-uni-progress-fill');
+      pFill.style.width = `${pct}%`;
+      el(pWrap, 'span', 'fgl-uni-progress-lbl', `${pct}% завершено (${doneCount}/${totalParts})`);
+
+      // Body
+      const body = el(modal, 'div', 'fgl-detail-body fgl-uni-body');
+
+      // 1. Tracked / selected items grouped by category
+      if (trackedItems.length === 0) {
+        el(
+          body,
+          'div',
+          'fgl-uni-empty-hint',
+          'Пока ни один тайтл из этой вселенной не добавлен в библиотеку. Выберите статус на любой карточке в разделе «Связанное» ниже — она автоматически добавится в нужную категорию.'
+        );
+      } else {
+        const groupsMap = new Map();
+        for (const it of trackedItems) {
+          const tv = it.category?.typeValue || 'Other';
+          const label = tv === 'Book' ? 'Книги / Ранобэ' : (it.category?.name || tv);
+          if (!groupsMap.has(tv)) groupsMap.set(tv, { typeValue: tv, label, items: [] });
+          groupsMap.get(tv).items.push(it);
+        }
+        const sortedGroups = [...groupsMap.values()].sort((a, b) => catRank(a.typeValue) - catRank(b.typeValue));
+        for (const g of sortedGroups) {
+          g.items.sort((a, b) => {
+            if (a.universeOrder !== null && b.universeOrder !== null && a.universeOrder !== b.universeOrder) {
+              return a.universeOrder - b.universeOrder;
+            }
+            const yDiff = (a.year || 9999) - (b.year || 9999);
+            if (yDiff !== 0) return yDiff;
+            return a.title.localeCompare(b.title, 'ru');
+          });
+
+          const secHead = el(body, 'div', 'fgl-uni-sec-head');
+          el(secHead, 'h3', 'fgl-panel-title', g.label).style.margin = '0';
+          el(secHead, 'span', 'fgl-section-count', `${g.items.length}`);
+
+          const grid = el(body, 'div', 'fgl-uni-grid');
+          for (const it of g.items) {
+            const card = el(grid, 'div', `fgl-uni-card ${it.statusGroup === 'completed' ? 'is-done' : ''}`);
+            const poster = el(card, 'div', 'fgl-uni-card-poster');
+            renderCoverBox(poster, it);
+            poster.addEventListener('click', () => this.openDetail(it, { backToUniverse: cleanName }));
+
+            const top = el(poster, 'div', 'fgl-card-top-badges');
+            if (it.universeRole) {
+              el(top, 'span', 'fgl-uni-role-badge', it.universeRole);
+            } else {
+              el(top, 'div');
+            }
+            if (it.myRating !== null) {
+              el(top, 'div', 'fgl-rating-badge is-mine', `★ ${it.myRating}`);
+            } else if (it.externalRatingDisplay) {
+              el(top, 'div', 'fgl-rating-badge is-ext', `★ ${it.externalRatingDisplay}`);
+            }
+
+            if (supportsProgress(it.category) && it.progress.pct !== null && it.progress.pct > 0 && it.progress.pct < 100) {
+              const strip = el(poster, 'div', 'fgl-poster-prog');
+              const fill = el(strip, 'div', 'fgl-poster-prog-fill');
+              fill.style.width = `${it.progress.pct}%`;
+            }
+
+            const cBody = el(card, 'div', 'fgl-uni-card-body');
+            const titleEl = el(cBody, 'div', 'fgl-uni-card-title', it.title);
+            titleEl.title = it.title;
+            titleEl.addEventListener('click', () => this.openDetail(it, { backToUniverse: cleanName }));
+
+            const metaRow = el(cBody, 'div', 'fgl-uni-card-meta');
+            const metaText = [it.year ? String(it.year) : '', supportsProgress(it.category) && it.progress.raw ? it.progress.raw : ''].filter(Boolean).join(' · ');
+            el(metaRow, 'span', '', metaText || it.category?.name || '');
+            if (supportsProgress(it.category) && (it.progress.total === null || (it.progress.current ?? 0) < it.progress.total)) {
+              const p1 = el(metaRow, 'button', 'fgl-plus1-sm', '+1');
+              p1.type = 'button';
+              p1.title = 'Увеличить прогресс на 1';
+              p1.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                await this.index.updateProgress(it, 'delta', 1);
+                this.renderMain(true);
+                renderContent();
+              });
+            }
+
+            const footer = el(card, 'div', 'fgl-uni-card-footer');
+            footer.addEventListener('click', (e) => e.stopPropagation());
+            const statuses = this.index.getStatusesForCategory(it.category.typeValue, it.status);
+            this.createDropdown(footer, {
+              value: it.status,
+              items: [
+                ...statuses.map((s) => ({ value: s, label: s, dot: getStatusGroup(s) })),
+                { value: '__remove__', label: '✕ Убрать из библиотеки' },
+              ],
+              highlightActive: false,
+              className: 'fgl-dd-side fgl-uni-card-dd',
+              onChange: async (val) => {
+                if (val === '__remove__') {
+                  if (!confirm(`Убрать «${it.title}» из библиотеки в корзину?`)) return;
+                  await this.app.fileManager.trashFile(it.file);
+                  this.index.rebuildAll();
+                  this.renderMain(true);
+                  renderContent();
+                  return;
+                }
+                if (val === it.status) return;
+                await this.index.updateStatus(it, val);
+                this.renderMain(true);
+                renderContent();
+              },
+            });
+          }
+        }
+      }
+
+      // 2. Bottom section: "Связанное" (unselected, not yet in library)
+      if (unselectedEntries.length > 0) {
+        el(body, 'div', 'fgl-uni-divider');
+        const relHead = el(body, 'div', 'fgl-uni-sec-head');
+        el(relHead, 'h3', 'fgl-panel-title', 'Связанное').style.margin = '0';
+        el(relHead, 'span', 'fgl-section-count', `${unselectedEntries.length} не выбрано`);
+
+        const typeOrder = ['anime', 'manga', 'ranobe'];
+        const typeLabels = { anime: 'Аниме', manga: 'Манга', ranobe: 'Ранобэ' };
+        const byType = new Map();
+        for (const e of unselectedEntries) {
+          const t = typeOrder.includes(e.entryType) ? e.entryType : 'anime';
+          if (!byType.has(t)) byType.set(t, []);
+          byType.get(t).push(e);
+        }
+
+        const renderUnselectedCards = (entries) => {
+          const grid = el(body, 'div', 'fgl-uni-grid');
+          for (const entry of entries) {
+            const targetCat = this.index.resolveCategoryForUniverseEntry(entry);
+            const card = el(grid, 'div', 'fgl-uni-card is-unselected');
+            const poster = el(card, 'div', 'fgl-uni-card-poster');
+            if (entry.coverUrl) {
+              const img = el(poster, 'img');
+              img.src = entry.coverUrl;
+              img.alt = entry.title;
+              img.loading = 'lazy';
+              img.addEventListener('error', () => {
+                img.remove();
+                el(poster, 'div', 'fgl-cover-fallback', entry.title.slice(0, 2).toUpperCase());
+              });
+            } else {
+              el(poster, 'div', 'fgl-cover-fallback', entry.title.slice(0, 2).toUpperCase());
+            }
+
+            const top = el(poster, 'div', 'fgl-card-top-badges');
+            const badgeText = entry.role || entry.relation || typeLabels[entry.entryType] || '';
+            if (badgeText) el(top, 'span', 'fgl-uni-role-badge', badgeText);
+            else el(top, 'div');
+
+            if (entry.url) {
+              const extA = el(top, 'a', 'fgl-uni-ext-link');
+              extA.href = entry.url;
+              extA.target = '_blank';
+              extA.rel = 'noopener noreferrer';
+              extA.title = 'Открыть на Shikimori';
+              setIcon(extA, 'external-link');
+              extA.addEventListener('click', (ev) => ev.stopPropagation());
+            }
+
+            const cBody = el(card, 'div', 'fgl-uni-card-body');
+            const titleEl = el(cBody, 'div', 'fgl-uni-card-title', entry.title);
+            titleEl.title = entry.title;
+
+            const metaRow = el(cBody, 'div', 'fgl-uni-card-meta');
+            el(metaRow, 'span', '', [typeLabels[entry.entryType] || targetCat.name, entry.year ? String(entry.year) : ''].filter(Boolean).join(' · '));
+
+            const footer = el(card, 'div', 'fgl-uni-card-footer');
+            footer.addEventListener('click', (e) => e.stopPropagation());
+            const statuses = this.index.getStatusesForCategory(targetCat.typeValue);
+            this.createDropdown(footer, {
+              value: '',
+              placeholder: 'Не выбрано',
+              items: statuses.map((s) => ({ value: s, label: s, dot: getStatusGroup(s) })),
+              highlightActive: false,
+              className: 'fgl-dd-side fgl-uni-card-dd',
+              onChange: async (val) => {
+                if (!val) return;
+                const ddBtn = footer.querySelector('.fgl-dd-btn');
+                if (ddBtn) {
+                  ddBtn.disabled = true;
+                  const lbl = ddBtn.querySelector('.fgl-dd-label');
+                  if (lbl) lbl.textContent = 'Добавление…';
+                }
+                try {
+                  await this.index.addUniverseEntryToLibrary(cleanName, entry, val);
+                  new Notice(`Добавлено: ${entry.title} (${val})`);
+                  this.renderMain(true);
+                  renderContent();
+                } catch (err) {
+                  console.warn('fg-library: add from universe failed', err);
+                  new Notice(`Ошибка добавления: ${err?.message || err}`);
+                  renderContent();
+                }
+              },
+            });
+          }
+        };
+
+        const showSubheaders = byType.size > 1;
+        for (const t of typeOrder) {
+          const list = byType.get(t);
+          if (!list || !list.length) continue;
+          if (showSubheaders) {
+            const sub = el(body, 'div', 'fgl-uni-subhead');
+            el(sub, 'span', '', typeLabels[t] || t);
+            el(sub, 'span', 'fgl-section-count', `${list.length}`);
+          }
+          renderUnselectedCards(list);
+        }
+      }
+    };
+
+    renderContent();
   }
 
   renderPosterCard(parent, item, extraHoverAction = null) {
@@ -5249,10 +6632,11 @@ class FgLibraryView extends ItemView {
     clearTimeout(this.noteSaveTimer);
   }
 
-  async openDetail(itemRef) {
+  async openDetail(itemRef, opts = {}) {
     const item = this.index.getItem(itemRef.path) || itemRef;
     this.closeOverlay();
     this.openDetailItemPath = item.path;
+    const backUniverse = opts?.backToUniverse || item.universe || '';
 
     const overlay = el(this.rootEl, 'div', 'fgl-overlay');
     this.overlayEl = overlay;
@@ -5376,6 +6760,13 @@ class FgLibraryView extends ItemView {
     iconSpan(coverBtn, 'image');
     el(coverBtn, 'span', '', 'Обложка');
     coverBtn.addEventListener('click', () => this.openCoverModal(item));
+
+    if (backUniverse) {
+      const uniBtn = el(links, 'button', 'fgl-btn is-accent');
+      iconSpan(uniBtn, 'layers');
+      el(uniBtn, 'span', '', `Вселенная: ${backUniverse}`);
+      uniBtn.addEventListener('click', () => this.openUniverseModal(backUniverse));
+    }
 
     const allUrls = [...new Set([item.url, ...item.projectLinks].filter(Boolean))];
     for (const u of allUrls.slice(0, 3)) {
@@ -5822,6 +7213,39 @@ class FgLibraryView extends ItemView {
     };
     renderCollectionsUI();
 
+    // Universe assignment
+    const cUni = el(ctrl, 'div', 'fgl-ctrl-group');
+    const renderUniverseSideUI = () => {
+      cUni.innerHTML = '';
+      el(cUni, 'div', 'fgl-ctrl-label', 'Вселенная');
+      const uniItems = [
+        { value: '__none__', label: 'Без вселенной' },
+        ...this.index.getAllUniverses().map((u) => ({ value: u, label: u })),
+      ];
+      this.createDropdown(cUni, {
+        value: item.universe || '__none__',
+        placeholder: 'Без вселенной',
+        searchable: true,
+        searchPlaceholder: 'Найти или создать…',
+        allowCreate: true,
+        items: uniItems,
+        highlightActive: Boolean(item.universe),
+        className: 'fgl-dd-side',
+        onChange: async (val) => {
+          const next = (!val || val === '__none__') ? '' : val;
+          if (next === (item.universe || '')) return;
+          const u = await this.index.setItemUniverse(item, next);
+          if (u) {
+            item.universe = u.universe;
+            renderUniverseSideUI();
+            this.renderMain(true);
+            new Notice(next ? `Добавлено во вселенную «${next}»` : 'Убрано из вселенной');
+          }
+        },
+      });
+    };
+    renderUniverseSideUI();
+
     // Read note body asynchronously
     const parts = await this.index.readNoteParts(item);
     if (this.openDetailItemPath !== item.path) return;
@@ -5831,6 +7255,117 @@ class FgLibraryView extends ItemView {
       const sec = el(mainCol, 'div');
       el(sec, 'h3', 'fgl-panel-title', 'Описание');
       el(sec, 'div', 'fgl-desc-text', parts.description);
+    }
+
+    // Per-season episode tracker (for Series or any item with seasons)
+    if (item.category?.typeValue === 'Series' || (Array.isArray(item.seasons) && item.seasons.length > 0)) {
+      const sSec = el(mainCol, 'div', 'fgl-seasons-sec');
+      const renderSeasonsUI = () => {
+        sSec.innerHTML = '';
+        const list = Array.isArray(item.seasons) ? item.seasons : [];
+        const sum = sumSeasonsProgress(list);
+
+        const sHead = el(sSec, 'div', 'fgl-section-head fgl-seasons-head');
+        const left = el(sHead, 'div', 'fgl-section-title-wrap');
+        el(left, 'h3', 'fgl-panel-title', 'Сезоны').style.margin = '0';
+        if (list.length) {
+          el(left, 'span', 'fgl-section-count', `${sum.completedSeasons} из ${sum.totalSeasons} сезонов · ${sum.watched}/${sum.total} эп.`);
+        }
+
+        const right = el(sHead, 'div', 'fgl-section-controls');
+        if (!list.length) {
+          const loadBtn = el(right, 'button', 'fgl-btn is-accent');
+          loadBtn.type = 'button';
+          iconSpan(loadBtn, 'download');
+          el(loadBtn, 'span', '', 'Загрузить сезоны');
+          loadBtn.addEventListener('click', () => this.handleRefreshItemMetadata(item, loadBtn));
+        }
+        const addSeasonBtn = el(right, 'button', 'fgl-btn', '+ Сезон');
+        addSeasonBtn.type = 'button';
+        addSeasonBtn.addEventListener('click', () => {
+          const nextNum = list.length ? Math.max(...list.map((s) => s.season)) + 1 : 1;
+          this.openPromptModal(`Добавить сезон ${nextNum}`, 'Количество серий', '10', async (rawTot) => {
+            const tot = Math.max(1, parseInt(String(rawTot || '').trim(), 10) || 1);
+            const nextList = [...list, { season: nextNum, watched: 0, total: tot }];
+            const prevGroup = item.statusGroup;
+            const u = await this.index.updateSeasons(item, nextList);
+            if (u) {
+              item.seasons = u.seasons;
+              syncItemFromUpdated(u, prevGroup, true);
+              renderSeasonsUI();
+              this.renderMain(true);
+            }
+          });
+        });
+
+        if (!list.length) {
+          const hint = el(sSec, 'div', 'fgl-seasons-empty', 'Список сезонов пока не загружен. Нажмите «Загрузить сезоны», чтобы подтянуть разбивку по сериям.');
+          return;
+        }
+
+        const grid = el(sSec, 'div', 'fgl-seasons-grid');
+        for (const s of list) {
+          const isDone = s.total > 0 && s.watched >= s.total;
+          const isWatching = s.watched > 0 && !isDone;
+          const pct = s.total > 0 ? Math.min(100, Math.round((s.watched / s.total) * 100)) : 0;
+          const card = el(grid, 'div', `fgl-season-card ${isDone ? 'is-done' : (isWatching ? 'is-watching' : '')}`);
+
+          const top = el(card, 'div', 'fgl-season-top');
+          const chkBtn = el(top, 'button', `fgl-btn fgl-season-check ${isDone ? 'is-done' : ''}`);
+          chkBtn.type = 'button';
+          chkBtn.title = isDone ? 'Снять отметку с сезона' : 'Отметить сезон полностью';
+          if (isDone) setIcon(chkBtn, 'check');
+          chkBtn.addEventListener('click', async () => {
+            const nextWatched = isDone ? 0 : s.total;
+            const nextList = list.map((x) => (x.season === s.season ? { ...x, watched: nextWatched } : x));
+            const prevGroup = item.statusGroup;
+            const u = await this.index.updateSeasons(item, nextList);
+            if (u) {
+              item.seasons = u.seasons;
+              syncItemFromUpdated(u, prevGroup, true);
+              renderSeasonsUI();
+              this.renderMain(true);
+            }
+          });
+          el(top, 'span', 'fgl-season-name', `Сезон ${s.season}`);
+
+          const ctrlRow = el(card, 'div', 'fgl-season-ctrl');
+          const minusB = el(ctrlRow, 'button', 'fgl-btn fgl-season-step', '−');
+          minusB.type = 'button';
+          minusB.disabled = s.watched <= 0;
+          const inp = el(ctrlRow, 'input', 'fgl-season-inp');
+          inp.type = 'number';
+          inp.min = '0';
+          if (s.total > 0) inp.max = String(s.total);
+          inp.value = String(s.watched);
+          const totLbl = el(ctrlRow, 'span', 'fgl-season-tot', s.total > 0 ? `/ ${s.total}` : '');
+          const plusB = el(ctrlRow, 'button', 'fgl-btn fgl-season-step', '+');
+          plusB.type = 'button';
+          plusB.disabled = s.total > 0 && s.watched >= s.total;
+
+          const applyVal = async (nextW) => {
+            const clamped = Math.max(0, s.total > 0 ? Math.min(s.total, Number(nextW) || 0) : (Number(nextW) || 0));
+            if (clamped === s.watched) { inp.value = String(s.watched); return; }
+            const nextList = list.map((x) => (x.season === s.season ? { ...x, watched: clamped } : x));
+            const prevGroup = item.statusGroup;
+            const u = await this.index.updateSeasons(item, nextList);
+            if (u) {
+              item.seasons = u.seasons;
+              syncItemFromUpdated(u, prevGroup, true);
+              renderSeasonsUI();
+              this.renderMain(true);
+            }
+          };
+          minusB.addEventListener('click', () => applyVal(s.watched - 1));
+          plusB.addEventListener('click', () => applyVal(s.watched + 1));
+          inp.addEventListener('change', () => applyVal(parseInt(inp.value, 10) || 0));
+
+          const bar = el(card, 'div', 'fgl-season-bar');
+          const fill = el(bar, 'div', 'fgl-season-bar-fill');
+          fill.style.width = `${pct}%`;
+        }
+      };
+      renderSeasonsUI();
     }
 
     // Trailer
@@ -5976,11 +7511,19 @@ class FgLibraryView extends ItemView {
       new Notice('В настройках FgLibrary не заданы категории.');
       return;
     }
-    let selectedCat = cats.find((c) => c.typeValue === defaultTypeValue) || cats[0];
-    let mode = selectedCat.contentType === 'manual' ? 'manual' : 'search';
+    // Always start in unified "Все" search mode so user can just type any title
+    let selectedCat = null; // null = Все
+    let mode = 'search';
+    let searchQuery = '';
+    let searchSort = 'relevance'; // relevance | rating | year | title
+    let allResults = [];
     let lastResults = [];
     let lastError = '';
+    let lastSearchedAll = false;
+    let lastSearchedQuery = '';
     let isBusy = false;
+
+    const getManualCat = () => selectedCat || cats[0];
 
     const createEmptyDraft = (cat) => ({
       title: '',
@@ -5995,6 +7538,7 @@ class FgLibraryView extends ItemView {
       genres: [],
       runtime: null,
       totalProgress: null,
+      seasons: [],
       ratings: {},
       url: '',
       projectLinks: [],
@@ -6006,7 +7550,27 @@ class FgLibraryView extends ItemView {
       sourceId: '',
       description: '',
     });
-    let draft = createEmptyDraft(selectedCat);
+    let draft = createEmptyDraft(getManualCat());
+
+    const resolveCategoryForResult = (r) => {
+      if (r?.catTypeValue) {
+        const byTv = cats.find((c) => c.typeValue === r.catTypeValue && (!r.catFolder || c.folder === r.catFolder))
+          || cats.find((c) => c.typeValue === r.catTypeValue);
+        if (byTv) return byTv;
+      }
+      if (r?.provider === 'shikimori-anime' || r?.provider === 'anilist-anime') return cats.find((c) => c.contentType === 'anime') || cats[0];
+      if (r?.provider === 'shikimori-manga' || r?.provider === 'anilist-manga') return cats.find((c) => c.contentType === 'comic') || cats[0];
+      if (r?.provider === 'shikimori-ranobe') return cats.find((c) => c.contentType === 'book') || cats.find((c) => c.contentType === 'comic') || cats[0];
+      if (r?.provider === 'steam') return cats.find((c) => c.contentType === 'game') || cats[0];
+      if (r?.provider === 'openlibrary' || r?.provider === 'librivox') return cats.find((c) => c.contentType === 'book') || cats[0];
+      if (r?.provider === 'imdb-series') return cats.find((c) => c.contentType === 'series') || cats[0];
+      if (r?.provider === 'imdb-movie') return cats.find((c) => c.contentType === 'movie') || cats[0];
+      return selectedCat || cats[0];
+    };
+
+    const isFranchiseCapable = (r) => Boolean(
+      r && ['shikimori-anime', 'shikimori-manga', 'shikimori-ranobe', 'anilist-anime', 'anilist-manga'].includes(r.provider)
+    );
 
     const overlay = el(this.rootEl, 'div', 'fgl-overlay');
     this.overlayEl = overlay;
@@ -6021,7 +7585,7 @@ class FgLibraryView extends ItemView {
     const head = el(modal, 'div', 'fgl-add-head');
     const titleWrap = el(head, 'div');
     el(titleWrap, 'h2', 'fgl-add-title', 'Добавить тайтл');
-    el(titleWrap, 'div', 'fgl-add-sub', 'Поиск по бесплатным базам, вставка ссылки или ручное создание');
+    el(titleWrap, 'div', 'fgl-add-sub', 'Единый поиск по всем базам, добавление вселенной в 1 клик или ручная форма');
     const closeBtn = el(head, 'button', 'fgl-detail-close');
     closeBtn.style.position = 'static';
     setIcon(closeBtn, 'x');
@@ -6029,22 +7593,127 @@ class FgLibraryView extends ItemView {
 
     const body = el(modal, 'div', 'fgl-add-body');
 
+    const importUniverseFromRef = async (ref, statusLine) => {
+      isBusy = true;
+      try {
+        if (statusLine) {
+          statusLine.style.color = '';
+          statusLine.textContent = `Ищу связанные части вселенной «${ref.title}»…`;
+        }
+        const { universeName, entries } = await MetadataProviders.fetchUniverse(ref);
+        if (!entries || entries.length <= 1) {
+          new Notice('Другие части вселенной не найдены — открываю карточку тайтла.');
+          const targetCat = resolveCategoryForResult(ref);
+          selectedCat = targetCat;
+          const details = await MetadataProviders.fetchDetails(ref);
+          draft = {
+            ...createEmptyDraft(targetCat),
+            ...(details || { title: ref.title, year: ref.year, coverUrl: ref.coverUrl }),
+            status: pickDefaultStatus(targetCat.typeValue),
+          };
+          if (!draft.coverUrl && draft.coverCandidates?.length) draft.coverUrl = draft.coverCandidates[0];
+          else if (!draft.coverUrl && ref.coverUrl) draft.coverUrl = ref.coverUrl;
+          mode = 'manual';
+          renderBody();
+          return;
+        }
+
+        const coverUrl = entries.find((e) => e.coverUrl && e.entryType === 'anime')?.coverUrl
+          || entries.find((e) => e.coverUrl)?.coverUrl
+          || ref.coverUrl
+          || '';
+        await this.index.saveUniverseRecord({ name: universeName, coverUrl, entries });
+
+        // Link any already-existing vault notes (without creating new ones!)
+        let linkedCount = 0;
+        for (const entry of entries) {
+          if (!entry.sourceId) continue;
+          const existing = this.index.findBySourceId(entry.sourceId);
+          if (existing) {
+            await this.index.setItemUniverse(existing, universeName, entry.role || entry.relation || '', entry.order);
+            linkedCount += 1;
+          }
+        }
+
+        const extraInfo = linkedCount > 0 ? ` · уже в библиотеке: ${linkedCount}` : '';
+        new Notice(`Вселенная «${universeName}» добавлена (${entries.length} частей${extraInfo}) — выберите статусы нужных тайтлов`);
+        this.closeOverlay();
+        this.renderMain(true);
+        this.openUniverseModal(universeName);
+      } catch (err) {
+        console.warn('fg-library: importUniverseFromRef failed', err);
+        new Notice(`Ошибка добавления вселенной: ${err?.message || err}`);
+        if (statusLine) {
+          statusLine.style.color = '#f9a8d4';
+          statusLine.textContent = `Ошибка: ${err?.message || err}`;
+        }
+      } finally {
+        isBusy = false;
+      }
+    };
+
+    const getVisibleSortedResults = () => {
+      const source = lastSearchedAll
+        ? (selectedCat
+          ? allResults.filter((r) => r.catTypeValue === selectedCat.typeValue && (!r.catFolder || r.catFolder === selectedCat.folder))
+          : allResults)
+        : lastResults;
+      const list = [...source];
+      if (searchSort === 'rating') {
+        list.sort((a, b) => (Number(b.rating) || -1) - (Number(a.rating) || -1));
+      } else if (searchSort === 'year') {
+        list.sort((a, b) => (Number(b.year) || 0) - (Number(a.year) || 0));
+      } else if (searchSort === 'title') {
+        list.sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'ru'));
+      } else {
+        list.sort((a, b) => scoreSearchMatch(lastSearchedQuery || searchQuery, b) - scoreSearchMatch(lastSearchedQuery || searchQuery, a));
+      }
+      return list;
+    };
+
     const renderBody = () => {
       body.innerHTML = '';
 
-      // Category pills
+      // Category pills (Все + all categories)
       const catBar = el(body, 'div', 'fgl-cat-bar');
       catBar.style.marginBottom = '12px';
+
+      const allPill = el(catBar, 'button', `fgl-pill ${!selectedCat ? 'is-active' : ''}`, 'Все');
+      allPill.addEventListener('click', () => {
+        selectedCat = null;
+        mode = 'search';
+        lastError = '';
+        renderBody();
+      });
+
       for (const c of cats) {
-        const pill = el(catBar, 'button', `fgl-pill ${c.typeValue === selectedCat.typeValue && c.folder === selectedCat.folder ? 'is-active' : ''}`, c.name);
-        pill.addEventListener('click', () => {
+        const isActive = selectedCat && c.typeValue === selectedCat.typeValue && c.folder === selectedCat.folder;
+        const pill = el(catBar, 'button', `fgl-pill ${isActive ? 'is-active' : ''}`, c.name);
+        pill.addEventListener('click', async () => {
           selectedCat = c;
-          lastResults = [];
-          lastError = '';
           draft.status = pickDefaultStatus(c.typeValue);
           draft.finishedDate = undefined;
-          if (c.contentType === 'manual') mode = 'manual';
-          renderBody();
+          if (c.contentType === 'manual') {
+            mode = 'manual';
+            renderBody();
+            return;
+          }
+          mode = 'search';
+          lastError = '';
+          const q = searchQuery.trim();
+          if (lastSearchedAll && lastSearchedQuery.toLowerCase() === q.toLowerCase()) {
+            const hasInCat = allResults.some((r) => r.catTypeValue === c.typeValue);
+            renderBody();
+            if (!hasInCat && q) {
+              const { results, error } = await MetadataProviders.search(c.contentType, q);
+              lastResults = (results || []).map((r) => ({ ...r, catTypeValue: c.typeValue, catName: c.name, catFolder: c.folder, contentType: c.contentType, mediaBadge: c.name }));
+              lastError = error || '';
+              lastSearchedAll = false;
+              renderBody();
+            }
+          } else {
+            renderBody();
+          }
         });
       }
 
@@ -6054,23 +7723,35 @@ class FgLibraryView extends ItemView {
       const searchTab = el(modeRow, 'button', `fgl-nav-btn ${mode === 'search' ? 'is-active' : ''}`, 'Поиск / ссылка');
       const manualTab = el(modeRow, 'button', `fgl-nav-btn ${mode === 'manual' ? 'is-active' : ''}`, 'Ручная форма');
       searchTab.addEventListener('click', () => { mode = 'search'; renderBody(); });
-      manualTab.addEventListener('click', () => { mode = 'manual'; renderBody(); });
+      manualTab.addEventListener('click', () => {
+        if (!selectedCat) selectedCat = cats[0];
+        mode = 'manual';
+        renderBody();
+      });
 
       if (mode === 'search') {
         const sRow = el(body, 'div', 'fgl-add-search-row');
         const qInp = el(sRow, 'input', 'fgl-filter-input');
         qInp.style.flex = '1';
-        qInp.placeholder = selectedCat.contentType === 'manual'
-          ? 'Вставьте ссылку (YouTube, статья, сайт)…'
-          : 'Название тайтла или прямая ссылка (Shikimori, Steam, IMDb, OpenLibrary)…';
+        qInp.value = searchQuery;
+        qInp.placeholder = !selectedCat
+          ? 'Введите название — поиск сразу по аниме, манге, ранобэ, фильмам, сериалам, играм и книгам…'
+          : (selectedCat.contentType === 'manual'
+            ? 'Вставьте ссылку (YouTube, статья, сайт)…'
+            : `Поиск в «${selectedCat.name}» или прямая ссылка…`);
+        qInp.addEventListener('input', () => { searchQuery = qInp.value; });
+
         const findBtn = el(sRow, 'button', 'fgl-btn is-primary', isBusy ? 'Поиск…' : 'Найти');
         findBtn.disabled = isBusy;
 
-        const statusLine = el(body, 'div', 'fgl-add-status');
+        const toolbar = el(body, 'div', 'fgl-add-toolbar');
+        const statusLine = el(toolbar, 'div', 'fgl-add-status');
+        const sortWrap = el(toolbar, 'div', 'fgl-add-sort-wrap');
         const resultsEl = el(body, 'div', 'fgl-add-results');
 
         const doSearch = async () => {
           const raw = qInp.value.trim();
+          searchQuery = qInp.value;
           if (!raw) return;
           const urlTarget = detectUrlTarget(raw);
           if (urlTarget) {
@@ -6085,7 +7766,9 @@ class FgLibraryView extends ItemView {
                 url: urlTarget.url,
               });
               if (details) {
-                draft = { ...createEmptyDraft(selectedCat), ...details, status: pickDefaultStatus(selectedCat.typeValue) };
+                const targetCat = getManualCat();
+                selectedCat = targetCat;
+                draft = { ...createEmptyDraft(targetCat), ...details, status: pickDefaultStatus(targetCat.typeValue) };
                 if (!draft.url) draft.url = urlTarget.url;
                 mode = 'manual';
                 renderBody();
@@ -6100,7 +7783,7 @@ class FgLibraryView extends ItemView {
             return;
           }
 
-          if (selectedCat.contentType === 'manual') {
+          if (selectedCat && selectedCat.contentType === 'manual') {
             draft = { ...createEmptyDraft(selectedCat), title: raw };
             mode = 'manual';
             renderBody();
@@ -6110,12 +7793,31 @@ class FgLibraryView extends ItemView {
           isBusy = true;
           findBtn.disabled = true;
           findBtn.textContent = 'Поиск…';
-          statusLine.textContent = '';
+          statusLine.textContent = selectedCat ? '' : 'Ищу во всех категориях…';
           resultsEl.innerHTML = '';
           try {
-            const { results, error } = await MetadataProviders.search(selectedCat.contentType, raw);
-            lastResults = results || [];
-            lastError = error || '';
+            if (!selectedCat) {
+              const { results, errors } = await MetadataProviders.searchAll(cats, raw);
+              allResults = results || [];
+              lastResults = [];
+              lastSearchedAll = true;
+              lastSearchedQuery = raw;
+              lastError = allResults.length ? '' : (errors?.[0] || '');
+            } else {
+              const { results, error } = await MetadataProviders.search(selectedCat.contentType, raw);
+              const badge = selectedCat.name;
+              lastResults = (results || []).map((r) => ({
+                ...r,
+                catTypeValue: selectedCat.typeValue,
+                catName: selectedCat.name,
+                catFolder: selectedCat.folder,
+                contentType: selectedCat.contentType,
+                mediaBadge: badge,
+              }));
+              lastSearchedAll = false;
+              lastSearchedQuery = raw;
+              lastError = error || '';
+            }
           } finally {
             isBusy = false;
             findBtn.disabled = false;
@@ -6126,14 +7828,36 @@ class FgLibraryView extends ItemView {
 
         const renderResults = () => {
           resultsEl.innerHTML = '';
+          sortWrap.innerHTML = '';
+          const visible = getVisibleSortedResults();
           if (lastError) {
             statusLine.textContent = lastError;
             statusLine.style.color = '#f9a8d4';
           } else {
             statusLine.style.color = '';
-            statusLine.textContent = lastResults.length ? `Найдено: ${lastResults.length}. Выберите подходящий вариант:` : '';
+            statusLine.textContent = visible.length
+              ? `Найдено: ${visible.length}${selectedCat ? ` · ${selectedCat.name}` : ' · все категории'}`
+              : '';
           }
-          for (const r of lastResults) {
+
+          if (visible.length > 1) {
+            this.createDropdown(sortWrap, {
+              value: searchSort,
+              highlightActive: false,
+              items: [
+                { value: 'relevance', label: 'По релевантности' },
+                { value: 'rating', label: 'По рейтингу' },
+                { value: 'year', label: 'По году' },
+                { value: 'title', label: 'По названию' },
+              ],
+              onChange: (val) => {
+                searchSort = val;
+                renderResults();
+              },
+            });
+          }
+
+          for (const r of visible) {
             const row = el(resultsEl, 'div', 'fgl-add-row');
             const thumb = el(row, 'div', 'fgl-add-thumb');
             if (r.coverUrl) {
@@ -6143,20 +7867,41 @@ class FgLibraryView extends ItemView {
               img.addEventListener('error', () => img.remove());
             }
             const info = el(row, 'div', 'fgl-add-row-info');
-            el(info, 'div', 'fgl-add-row-title', r.title);
+            const titleLine = el(info, 'div', 'fgl-add-row-title-line');
+            el(titleLine, 'div', 'fgl-add-row-title', r.title);
+            if (r.mediaBadge) {
+              el(titleLine, 'span', 'fgl-add-cat-badge', r.mediaBadge);
+            }
             const metaParts = [r.subtitle, r.year, r.rating ? `★ ${r.rating}` : '', r.extra].filter(Boolean);
             if (metaParts.length) el(info, 'div', 'fgl-add-row-meta', metaParts.join(' · '));
 
-            const pickBtn = el(row, 'button', 'fgl-btn is-primary', 'Выбрать');
+            const actions = el(row, 'div', 'fgl-add-row-actions');
+            if (isFranchiseCapable(r)) {
+              const uniBtn = el(actions, 'button', 'fgl-btn is-accent', 'Вселенная');
+              uniBtn.type = 'button';
+              uniBtn.title = 'Добавить все сезоны, фильмы, OVA, мангу и ранобэ этой вселенной в 1 клик';
+              uniBtn.addEventListener('click', async () => {
+                if (isBusy) return;
+                uniBtn.disabled = true;
+                uniBtn.textContent = '…';
+                await importUniverseFromRef(r, statusLine);
+                uniBtn.disabled = false;
+                uniBtn.textContent = 'Вселенная';
+              });
+            }
+
+            const pickBtn = el(actions, 'button', 'fgl-btn is-primary', 'Выбрать');
             pickBtn.addEventListener('click', async () => {
+              const targetCat = resolveCategoryForResult(r);
+              selectedCat = targetCat;
               pickBtn.disabled = true;
               pickBtn.textContent = 'Загрузка…';
               try {
                 const details = await MetadataProviders.fetchDetails(r);
                 draft = {
-                  ...createEmptyDraft(selectedCat),
+                  ...createEmptyDraft(targetCat),
                   ...(details || { title: r.title, year: r.year, coverUrl: r.coverUrl }),
-                  status: pickDefaultStatus(selectedCat.typeValue),
+                  status: pickDefaultStatus(targetCat.typeValue),
                 };
                 if (!draft.coverUrl && draft.coverCandidates?.length) draft.coverUrl = draft.coverCandidates[0];
                 else if (!draft.coverUrl && r.coverUrl) draft.coverUrl = r.coverUrl;
@@ -6165,13 +7910,13 @@ class FgLibraryView extends ItemView {
               } catch (err) {
                 console.warn('fg-library: fetchDetails failed', err);
                 new Notice('Не удалось загрузить детали — открыта ручная форма.');
-                draft = { ...createEmptyDraft(selectedCat), title: r.title, year: r.year || '', coverUrl: r.coverUrl || '' };
+                draft = { ...createEmptyDraft(targetCat), title: r.title, year: r.year || '', coverUrl: r.coverUrl || '' };
                 mode = 'manual';
                 renderBody();
               }
             });
           }
-          if (!lastResults.length && !lastError && qInp.value.trim()) {
+          if (!visible.length && !lastError && (searchQuery.trim() || lastSearchedQuery)) {
             const empty = el(resultsEl, 'div', 'fgl-empty', 'Ничего не найдено. Попробуйте другой запрос или заполните карточку вручную.');
             empty.style.padding = '20px';
           }
@@ -6185,9 +7930,11 @@ class FgLibraryView extends ItemView {
         setTimeout(() => qInp.focus(), 20);
       } else {
         // Manual / Preview form
+        const formCat = getManualCat();
+        selectedCat = formCat;
         const form = el(body, 'div', 'fgl-add-form');
 
-        const urlAssist = selectedCat.contentType === 'manual' ? el(form, 'div', 'fgl-add-search-row') : null;
+        const urlAssist = formCat.contentType === 'manual' ? el(form, 'div', 'fgl-add-search-row') : null;
         if (urlAssist) {
           const uInp = el(urlAssist, 'input', 'fgl-filter-input');
           uInp.style.flex = '1';
@@ -8879,6 +10626,7 @@ class FgLibraryPlugin extends Plugin {
         ? cloneCategories(loaded.categories)
         : (needsSave = true, cloneCategories(DEFAULT_CATEGORIES)),
       customCollections: Array.isArray(loaded.customCollections) ? loaded.customCollections : [],
+      universes: Array.isArray(loaded.universes) ? loaded.universes : [],
       gridCols: Number.isInteger(loaded.gridCols) ? loaded.gridCols : DEFAULT_SETTINGS.gridCols,
     };
     if (needsSave) {
@@ -9009,6 +10757,13 @@ FgLibraryPlugin._helpers = {
   isValidImageBuffer,
   formatDescriptionCallout,
   upsertDescriptionInBody,
+  parseSeasons,
+  formatSeasons,
+  mergeSeasons,
+  sumSeasonsProgress,
+  scoreSearchMatch,
+  normalizeUniverseTitle,
+  splitUniverseEntries,
   applyMetadataMergeToFm,
   MetadataProviders,
   urlHost,
