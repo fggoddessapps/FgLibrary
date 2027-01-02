@@ -312,14 +312,22 @@ function parseRuntimeMinutes(val) {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function parsePlaytimeHours(fm) {
-  const raw = fm['Playtime Steam'] ?? fm['Playtime'] ?? fm['Playtime Epic'];
+function parsePlaytimeValue(raw) {
   if (raw === undefined || raw === null || raw === '') return null;
   const s = String(raw).trim();
+  if (!s) return null;
   const num = Number(s.replace(/[^\d.,]/g, '').replace(',', '.'));
   if (!Number.isFinite(num) || num <= 0) return null;
   if (/мин|min|\bm\b/i.test(s) && !/ч|h/i.test(s)) return Math.round((num / 60) * 10) / 10;
   return Math.round(num * 10) / 10;
+}
+
+function parsePlaytimeHours(fm) {
+  for (const key of ['Playtime', 'Playtime Steam', 'Playtime Epic']) {
+    const v = parsePlaytimeValue(fm[key]);
+    if (v !== null) return v;
+  }
+  return null;
 }
 
 function extractYoutubeId(url) {
@@ -1146,6 +1154,144 @@ function detectUrlTarget(rawUrl) {
   return { kind: 'generic', contentType: 'manual', id: '', url: s };
 }
 
+function normalizeShikiUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('//')) return `https:${s}`;
+  if (s.startsWith('/')) return `https://shikimori.io${s}`;
+  return /^https?:\/\//i.test(s) ? s : '';
+}
+
+function extractShikimoriRef(item) {
+  const urls = [item?.url, ...(Array.isArray(item?.projectLinks) ? item.projectLinks : [])];
+  for (const u of urls) {
+    const det = detectUrlTarget(u);
+    if (det?.kind === 'shikimori-anime') return { kind: 'anime', id: det.id };
+    if (det?.kind === 'shikimori-manga') return { kind: 'manga', id: det.id };
+  }
+  const sid = String(item?.sourceId || '').trim();
+  const malM = /^mal:(\d+)$/.exec(sid);
+  if (malM) {
+    return { kind: item?.category?.contentType === 'comic' ? 'manga' : 'anime', id: malM[1] };
+  }
+  if (item?.source === 'shikimori') {
+    const mangaM = /^manga:(\d+)$/.exec(sid);
+    if (mangaM) return { kind: 'manga', id: mangaM[1] };
+  }
+  return null;
+}
+
+function mergeUniverseEntries(currentItem, manualItems, shikiEntries, byShikiKey) {
+  const entries = [];
+  const seenPaths = new Set();
+  const seenShiki = new Set();
+  const byPathEntry = new Map();
+
+  for (const it of (Array.isArray(manualItems) ? manualItems : [])) {
+    if (!it?.path || seenPaths.has(it.path)) continue;
+    seenPaths.add(it.path);
+    if (it.shikiRef) seenShiki.add(`${it.shikiRef.kind}:${it.shikiRef.id}`);
+    const entry = {
+      key: it.path,
+      isCurrent: it.path === currentItem?.path,
+      localItem: it,
+      shiki: null,
+      title: it.title,
+      year: it.year || null,
+      format: '',
+      relation: '',
+      coverUrl: it.coverUrl || '',
+      categoryLabel: it.category?.name || '',
+      dateTs: it.released?.ts || (it.year ? Date.UTC(it.year, 0, 1) : 0),
+    };
+    entries.push(entry);
+    byPathEntry.set(it.path, entry);
+  }
+
+  for (const sn of (Array.isArray(shikiEntries) ? shikiEntries : [])) {
+    if (!sn?.kind || !sn?.id) continue;
+    const sKey = `${sn.kind}:${sn.id}`;
+    const local = byShikiKey?.get(sKey) || null;
+    if (local && seenPaths.has(local.path)) {
+      const existing = byPathEntry.get(local.path);
+      if (existing) {
+        if (!existing.format && sn.format) existing.format = sn.format;
+        if (!existing.relation && sn.relation) existing.relation = sn.relation;
+        if (!existing.dateTs && sn.dateTs) existing.dateTs = sn.dateTs;
+        if (!existing.year && sn.year) existing.year = sn.year;
+      }
+      continue;
+    }
+    if (seenShiki.has(sKey)) continue;
+    seenShiki.add(sKey);
+    if (local) {
+      seenPaths.add(local.path);
+      const entry = {
+        key: local.path,
+        isCurrent: local.path === currentItem?.path,
+        localItem: local,
+        shiki: sn,
+        title: local.title,
+        year: local.year || sn.year || null,
+        format: sn.format || '',
+        relation: sn.relation || '',
+        coverUrl: local.coverUrl || sn.coverUrl || '',
+        categoryLabel: local.category?.name || (sn.kind === 'manga' ? 'Манга' : 'Аниме'),
+        dateTs: local.released?.ts || sn.dateTs || (local.year ? Date.UTC(local.year, 0, 1) : 0),
+      };
+      entries.push(entry);
+      byPathEntry.set(local.path, entry);
+    } else {
+      entries.push({
+        key: sKey,
+        isCurrent: false,
+        localItem: null,
+        shiki: sn,
+        title: sn.title,
+        year: sn.year || null,
+        format: sn.format || '',
+        relation: sn.relation || '',
+        coverUrl: sn.coverUrl || '',
+        categoryLabel: sn.kind === 'manga' ? 'Манга' : 'Аниме',
+        dateTs: sn.dateTs || (sn.year ? Date.UTC(sn.year, 0, 1) : 0),
+      });
+    }
+  }
+
+  entries.sort((a, b) => {
+    const ya = a.year || 9999;
+    const yb = b.year || 9999;
+    if (ya !== yb) return ya - yb;
+    const da = a.dateTs || Number.MAX_SAFE_INTEGER;
+    const db = b.dateTs || Number.MAX_SAFE_INTEGER;
+    if (da !== db) return da - db;
+    const la = a.localItem ? 0 : 1;
+    const lb = b.localItem ? 0 : 1;
+    if (la !== lb) return la - lb;
+    return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
+  });
+
+  return entries;
+}
+
+function groupUniverseEntries(entries, currentCatName = '', categories = []) {
+  const byCat = new Map();
+  for (const e of (Array.isArray(entries) ? entries : [])) {
+    const label = e.categoryLabel || 'Остальное';
+    if (!byCat.has(label)) byCat.set(label, []);
+    byCat.get(label).push(e);
+  }
+  const order = [];
+  const addKey = (k) => {
+    if (k && byCat.has(k) && !order.includes(k)) order.push(k);
+  };
+  addKey(currentCatName);
+  for (const c of (Array.isArray(categories) ? categories : [])) addKey(c?.name);
+  const rest = [...byCat.keys()].filter((k) => !order.includes(k)).sort((a, b) => a.localeCompare(b, 'ru'));
+  for (const k of rest) order.push(k);
+  return order.map((label) => ({ label, items: byCat.get(label) }));
+}
+
 function safeYear(val) {
   if (val === undefined || val === null || val === '') return null;
   const m = String(val).match(/(18|19|20)\d{2}/);
@@ -1268,6 +1414,34 @@ function isEmptyFmVal(v) {
   return false;
 }
 
+function scoreSearchMatch(query, item, rankIndex = 0) {
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const nq = norm(query);
+  if (!nq) return 0;
+
+  const scoreText = (text) => {
+    const t = norm(text);
+    if (!t) return 0;
+    if (t === nq) return 100;
+    if (t.startsWith(nq + ' ') || t.startsWith(nq)) return 80;
+    if (t.includes(nq)) return 65;
+    const tokens = [...new Set(nq.split(' ').filter(Boolean))];
+    if (!tokens.length) return 0;
+    let matched = 0;
+    for (const tok of tokens) {
+      if (t.includes(tok)) matched++;
+    }
+    if (matched === tokens.length) return 50;
+    return Math.round((matched / tokens.length) * 35);
+  };
+
+  const textScore = Math.max(scoreText(item?.title), scoreText(item?.subtitle));
+  const rankBonus = Math.max(0, 10 - rankIndex);
+  const coverBonus = item?.coverUrl ? 2 : 0;
+  const ratingBonus = item?.rating ? 1 : 0;
+  return textScore + rankBonus + coverBonus + ratingBonus;
+}
+
 const MetadataProviders = {
   async requestJson(url, opts = {}) {
     try {
@@ -1311,6 +1485,74 @@ const MetadataProviders = {
       return this.searchMoviesOrSeries(q, contentType === 'series');
     }
     return { results: [], error: '' };
+  },
+
+  async searchAll(categories, query) {
+    const q = String(query || '').trim();
+    if (!q) return { results: [], error: '' };
+
+    const seenTypes = new Set();
+    const searchableCats = [];
+    for (const c of (Array.isArray(categories) ? categories : [])) {
+      if (!c?.contentType || c.contentType === 'manual' || seenTypes.has(c.contentType)) continue;
+      seenTypes.add(c.contentType);
+      searchableCats.push(c);
+    }
+    if (!searchableCats.length) return { results: [], error: '' };
+
+    const responses = await Promise.all(
+      searchableCats.map(async (cat) => {
+        try {
+          return await this.search(cat.contentType, q);
+        } catch {
+          return { results: [], error: 'Источник временно недоступен' };
+        }
+      })
+    );
+
+    const seenKeys = new Set();
+    const seenImdb = new Set();
+    const collected = [];
+    let failedCount = 0;
+
+    responses.forEach((res, catIdx) => {
+      const list = Array.isArray(res?.results) ? res.results : [];
+      if (res?.error && !list.length) failedCount++;
+      const cat = searchableCats[catIdx];
+      list.slice(0, 8).forEach((r, idx) => {
+        const key = `${r.provider}:${r.id}`;
+        if (seenKeys.has(key)) return;
+        const isImdb = /^tt\d+$/.test(String(r.id || ''));
+        if (isImdb) {
+          const imdbKey = `imdb:${r.id}`;
+          if (seenImdb.has(imdbKey)) return;
+          seenImdb.add(imdbKey);
+        }
+        seenKeys.add(key);
+        collected.push({
+          ...r,
+          category: cat,
+          _score: scoreSearchMatch(q, r, idx),
+          _rank: idx,
+          _catOrder: catIdx,
+        });
+      });
+    });
+
+    collected.sort((a, b) => {
+      if (b._score !== a._score) return b._score - a._score;
+      if (a._rank !== b._rank) return a._rank - b._rank;
+      return a._catOrder - b._catOrder;
+    });
+
+    const merged = collected.slice(0, 30).map(({ _score, _rank, _catOrder, ...rest }) => rest);
+    if (!merged.length && failedCount === searchableCats.length) {
+      return { results: [], error: 'Источники поиска временно недоступны. Можно заполнить карточку вручную.' };
+    }
+    if (merged.length > 0 && failedCount > 0) {
+      return { results: merged, error: 'часть источников не ответила' };
+    }
+    return { results: merged, error: '' };
   },
 
   async searchShikimoriOrAniList(query, isManga) {
@@ -1510,7 +1752,7 @@ const MetadataProviders = {
     if (ref.provider === 'librivox') {
       return this.fetchLibriVoxDetails(ref.raw);
     }
-    if (ref.provider === 'imdb-movie' || ref.provider === 'imdb-series') {
+    if (ref.provider === 'imdb' || ref.provider === 'imdb-movie' || ref.provider === 'imdb-series') {
       return this.fetchMovieOrSeriesDetails(ref.id, ref.provider === 'imdb-series');
     }
     if (ref.provider === 'youtube') {
@@ -1947,6 +2189,7 @@ const MetadataProviders = {
       projectLinks,
       source: 'cinemeta',
       sourceId: cleanId,
+      detectedContentType: actualSeries ? 'series' : 'movie',
       gallery: m.background ? [String(m.background)] : [],
       trailer: trailerSource,
     };
@@ -2036,6 +2279,120 @@ const MetadataProviders = {
       gallery: [],
       trailer: '',
     };
+  },
+
+  async fetchShikimoriUniverse(kind, id) {
+    const cleanId = String(id || '').replace(/\D+/g, '');
+    if (!cleanId) return { items: [], ok: false };
+    const normKind = kind === 'manga' ? 'manga' : 'anime';
+    const cacheKey = `${normKind}:${cleanId}`;
+    if (!this._universeCache) this._universeCache = new Map();
+    const cached = this._universeCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts) < 10 * 60 * 1000) {
+      return { items: cached.items, ok: true };
+    }
+
+    const segment = normKind === 'manga' ? 'mangas' : 'animes';
+    const headers = { 'User-Agent': 'FgLibrary/1.0' };
+    const [franRes, relRes] = await Promise.all([
+      this.requestJson(`https://shikimori.io/api/${segment}/${cleanId}/franchise`, { headers }),
+      this.requestJson(`https://shikimori.io/api/${segment}/${cleanId}/related`, { headers }),
+    ]);
+
+    const map = new Map();
+    const upsert = (entry) => {
+      if (!entry?.kind || !entry?.id) return;
+      const k = `${entry.kind}:${entry.id}`;
+      const prev = map.get(k);
+      if (!prev) {
+        map.set(k, entry);
+      } else {
+        if (!prev.relation && entry.relation) prev.relation = entry.relation;
+        if (!prev.format && entry.format) prev.format = entry.format;
+        if (!prev.year && entry.year) prev.year = entry.year;
+        if (!prev.coverUrl && entry.coverUrl) prev.coverUrl = entry.coverUrl;
+        if (!prev.url && entry.url) prev.url = entry.url;
+        if (!prev.dateTs && entry.dateTs) prev.dateTs = entry.dateTs;
+        if (!prev.title && entry.title) prev.title = entry.title;
+      }
+    };
+
+    const franNodes = Array.isArray(franRes.json?.nodes) ? franRes.json.nodes : [];
+    for (const n of franNodes) {
+      if (!n?.id) continue;
+      upsert({
+        kind: normKind,
+        id: String(n.id),
+        title: String(n.name || '').trim(),
+        year: safeYear(n.year),
+        format: String(n.kind || '').trim(),
+        relation: '',
+        coverUrl: normalizeShikiUrl(n.image_url),
+        url: normalizeShikiUrl(n.url),
+        dateTs: Number(n.date) > 0 ? Number(n.date) * 1000 : 0,
+      });
+    }
+
+    let firstRelatedAnimeId = '';
+    const relList = Array.isArray(relRes.json) ? relRes.json : [];
+    for (const r of relList) {
+      const relLabel = String(r.relation_russian || r.relation || '').trim();
+      if (r.anime?.id) {
+        const aid = String(r.anime.id);
+        if (!firstRelatedAnimeId) firstRelatedAnimeId = aid;
+        upsert({
+          kind: 'anime',
+          id: aid,
+          title: String(r.anime.russian || r.anime.name || '').trim(),
+          year: safeYear(r.anime.aired_on),
+          format: '',
+          relation: relLabel,
+          coverUrl: normalizeShikiUrl(r.anime.image?.preview || r.anime.image?.original),
+          url: normalizeShikiUrl(r.anime.url),
+          dateTs: parseDateValue(r.anime.aired_on).ts || 0,
+        });
+      }
+      if (r.manga?.id) {
+        upsert({
+          kind: 'manga',
+          id: String(r.manga.id),
+          title: String(r.manga.russian || r.manga.name || '').trim(),
+          year: safeYear(r.manga.aired_on),
+          format: '',
+          relation: relLabel,
+          coverUrl: normalizeShikiUrl(r.manga.image?.preview || r.manga.image?.original),
+          url: normalizeShikiUrl(r.manga.url),
+          dateTs: parseDateValue(r.manga.aired_on).ts || 0,
+        });
+      }
+    }
+
+    if (normKind === 'manga' && firstRelatedAnimeId) {
+      const aFran = await this.requestJson(
+        `https://shikimori.io/api/animes/${firstRelatedAnimeId}/franchise`,
+        { headers }
+      );
+      const aNodes = Array.isArray(aFran.json?.nodes) ? aFran.json.nodes : [];
+      for (const n of aNodes) {
+        if (!n?.id) continue;
+        upsert({
+          kind: 'anime',
+          id: String(n.id),
+          title: String(n.name || '').trim(),
+          year: safeYear(n.year),
+          format: String(n.kind || '').trim(),
+          relation: '',
+          coverUrl: normalizeShikiUrl(n.image_url),
+          url: normalizeShikiUrl(n.url),
+          dateTs: Number(n.date) > 0 ? Number(n.date) * 1000 : 0,
+        });
+      }
+    }
+
+    const items = [...map.values()].filter((x) => x.title);
+    const ok = Boolean(franRes.ok || relRes.ok);
+    if (ok) this._universeCache.set(cacheKey, { items, ts: Date.now() });
+    return { items, ok };
   },
 
   resolveTargetForItem(item, fm) {
@@ -2135,6 +2492,8 @@ class LibraryIndex {
     this.statusSet = new Set();
     this.allGenres = [];
     this.allCustomCollections = [];
+    this.allUniverses = [];
+    this.byShikiKey = new Map();
     this.allStatuses = [];
     this.onUpdate = null;
     this.rebuildTimer = null;
@@ -2225,6 +2584,8 @@ class LibraryIndex {
     const coverUrl = this.resolveCoverUrl(fm[coverProp] ?? fm.Cover, file.path);
     const source = fm.Source ? String(fm.Source).trim() : '';
     const sourceId = fm['Source ID'] !== undefined && fm['Source ID'] !== null ? String(fm['Source ID']).trim() : '';
+    const universe = String(fm['Вселенная'] || '').trim();
+    const shikiRef = extractShikimoriRef({ url, projectLinks, source, sourceId, category: cat });
     const coverFallbacks = [];
     const addFallback = (u) => {
       if (!u || typeof u !== 'string') return;
@@ -2240,7 +2601,7 @@ class LibraryIndex {
     if (gallery[0]) addFallback(gallery[0]);
     const history = parseHistoryEntries(fm['История Library']);
 
-    const searchText = [title, file.basename, ...aliases, ...creators, ...genres, ...collections].join(' ').toLowerCase();
+    const searchText = [title, file.basename, ...aliases, ...creators, ...genres, ...collections, universe].join(' ').toLowerCase();
 
     return {
       path: file.path,
@@ -2282,6 +2643,8 @@ class LibraryIndex {
       projectLinks,
       source,
       sourceId,
+      universe,
+      shikiRef,
       coverUrl,
       coverFallbacks,
       history,
@@ -2318,6 +2681,8 @@ class LibraryIndex {
 
   recomputeDerived() {
     const collCounts = new Map();
+    const univCounts = new Map();
+    this.byShikiKey = new Map();
     const savedCustom = this.plugin.settings.customCollections || [];
     for (const name of savedCustom) collCounts.set(name, 0);
 
@@ -2327,8 +2692,18 @@ class LibraryIndex {
       for (const c of custom) {
         collCounts.set(c, (collCounts.get(c) || 0) + 1);
       }
+      if (item.universe) {
+        univCounts.set(item.universe, (univCounts.get(item.universe) || 0) + 1);
+      }
+      if (item.shikiRef) {
+        const k = `${item.shikiRef.kind}:${item.shikiRef.id}`;
+        if (!this.byShikiKey.has(k)) this.byShikiKey.set(k, item);
+      }
     }
     this.allCustomCollections = [...collCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ru'))
+      .map(([name, count]) => ({ name, count }));
+    this.allUniverses = [...univCounts.entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ru'))
       .map(([name, count]) => ({ name, count }));
   }
@@ -2542,6 +2917,26 @@ class LibraryIndex {
     return this.getItem(file.path) || item;
   }
 
+  async updatePlaytime(item, hours) {
+    const file = this.app.vault.getAbstractFileByPath(item.path);
+    if (!(file instanceof TFile)) return null;
+    const nextVal = parsePlaytimeValue(hours);
+    let nextFm = null;
+    await this.app.fileManager.processFrontMatter(file, (fm) => {
+      if (nextVal !== null) {
+        fm['Playtime'] = nextVal;
+        if (fm['Playtime Steam'] !== undefined) fm['Playtime Steam'] = nextVal;
+      } else {
+        delete fm['Playtime'];
+        delete fm['Playtime Steam'];
+        delete fm['Playtime Epic'];
+      }
+      nextFm = { ...fm };
+    });
+    this.refreshItemSync(file, nextFm);
+    return this.getItem(file.path) || item;
+  }
+
   async updateRating(item, rating) {
     const file = this.app.vault.getAbstractFileByPath(item.path);
     if (!(file instanceof TFile)) return null;
@@ -2647,6 +3042,26 @@ class LibraryIndex {
     this.plugin.settings.customCollections = (this.plugin.settings.customCollections || []).filter((n) => n !== name);
     await this.plugin.saveSettings();
     this.rebuildAll();
+  }
+
+  getUniverseItems(universeName) {
+    const needle = String(universeName || '').trim().toLowerCase();
+    if (!needle) return [];
+    return this.items.filter((i) => i.universe && i.universe.toLowerCase() === needle);
+  }
+
+  async updateUniverse(item, universeName) {
+    const file = this.app.vault.getAbstractFileByPath(item.path);
+    if (!(file instanceof TFile)) return null;
+    const clean = String(universeName || '').trim();
+    let nextFm = null;
+    await this.app.fileManager.processFrontMatter(file, (fm) => {
+      if (clean) fm['Вселенная'] = clean;
+      else delete fm['Вселенная'];
+      nextFm = { ...fm };
+    });
+    this.refreshItemSync(file, nextFm);
+    return this.getItem(file.path) || item;
   }
 
   refreshItemSync(file, fmOverride = null) {
@@ -2836,6 +3251,7 @@ class LibraryIndex {
       }
       if (draft.source) fm.Source = String(draft.source);
       if (draft.sourceId) fm['Source ID'] = String(draft.sourceId);
+      if (draft.universe && String(draft.universe).trim()) fm['Вселенная'] = String(draft.universe).trim();
       if (coverValue) fm[coverProp] = coverValue;
       if (coverSourceUrl) fm['Источник обложки'] = coverSourceUrl;
       if (draft.ratings && typeof draft.ratings === 'object') {
@@ -3273,6 +3689,13 @@ class FgLibraryView extends ItemView {
           this.closeDropdown();
           return;
         }
+        const subOverlays = this.rootEl.querySelectorAll('.fgl-sub-overlay');
+        if (subOverlays.length) {
+          e.preventDefault();
+          e.stopPropagation();
+          subOverlays[subOverlays.length - 1].remove();
+          return;
+        }
         const activeRwCal = this.overlayEl?.querySelector('.fgl-rw-cal-btn.is-active');
         if (activeRwCal && e.target?.closest?.('.fgl-rw-date-pop')) {
           e.preventDefault();
@@ -3622,7 +4045,7 @@ class FgLibraryView extends ItemView {
     addBtn.title = 'Добавить';
     addBtn.setAttribute('aria-label', 'Добавить');
     setIcon(addBtn, 'plus');
-    addBtn.addEventListener('click', () => this.openAddModal(this.filters.cat));
+    addBtn.addEventListener('click', () => this.openAddModal());
 
     const luckyBtn = el(bar, 'button', 'fgl-lucky-btn');
     luckyBtn.title = 'Мне повезёт';
@@ -5237,6 +5660,7 @@ class FgLibraryView extends ItemView {
 
   closeOverlay() {
     this.closeDropdown();
+    this.rootEl?.querySelectorAll('.fgl-sub-overlay').forEach((n) => n.remove());
     if (typeof this.overlayCleanup === 'function') {
       try { this.overlayCleanup(); } catch {}
       this.overlayCleanup = null;
@@ -5291,7 +5715,11 @@ class FgLibraryView extends ItemView {
     el(kicker, 'span', 'fgl-detail-cat', item.category.name);
     if (item.year) el(kicker, 'span', '', String(item.year));
     if (item.runtime) el(kicker, 'span', '', `· ${item.runtime} мин`);
-    if (item.playtime) el(kicker, 'span', '', `· ${item.playtime} ч в игре`);
+    const isGame = item.category.typeValue === 'Game' || item.category.contentType === 'game';
+    const playtimeKickerEl = (isGame || item.playtime)
+      ? el(kicker, 'span', '', item.playtime ? `· ${item.playtime} ч в игре` : '')
+      : null;
+    if (playtimeKickerEl && !item.playtime) playtimeKickerEl.style.display = 'none';
     if (item.country.length) el(kicker, 'span', '', `· ${item.country.join(', ')}`);
 
     el(head, 'h1', 'fgl-detail-title', item.title);
@@ -5358,6 +5786,11 @@ class FgLibraryView extends ItemView {
         new Notice(`Не удалось обновить любимое: ${err?.message || err}`);
       }
     });
+
+    const univBtn = el(links, 'button', 'fgl-btn');
+    iconSpan(univBtn, 'layers');
+    el(univBtn, 'span', '', 'Вселенная');
+    univBtn.addEventListener('click', () => this.openUniverseModal(item));
 
     const openMdBtn = el(links, 'button', 'fgl-btn');
     iconSpan(openMdBtn, 'file-text');
@@ -5559,6 +5992,67 @@ class FgLibraryView extends ItemView {
       applyStatusUI(targetSt, `Завершено: ${targetSt}`);
     });
     syncDoneBtn();
+
+    // Playtime (games only)
+    if (isGame) {
+      const cPt = el(ctrl, 'div', 'fgl-ctrl-group');
+      const ptLblRow = el(cPt, 'div', 'fgl-ctrl-label-row');
+      el(ptLblRow, 'div', 'fgl-ctrl-label', 'Наиграно (ч)');
+      const ptClrBtn = el(ptLblRow, 'button', 'fgl-ctrl-link', 'Сброс');
+      ptClrBtn.type = 'button';
+      const ptInp = el(cPt, 'input', 'fgl-filter-input fgl-side-input');
+      ptInp.type = 'text';
+      ptInp.inputMode = 'decimal';
+      ptInp.placeholder = 'Например: 12.5';
+      const syncPlaytimeUI = () => {
+        ptInp.value = item.playtime ? String(item.playtime) : '';
+        ptClrBtn.style.display = item.playtime ? '' : 'none';
+        if (playtimeKickerEl) {
+          playtimeKickerEl.textContent = item.playtime ? `· ${item.playtime} ч в игре` : '';
+          playtimeKickerEl.style.display = item.playtime ? '' : 'none';
+        }
+      };
+      const applyPlaytime = async (raw) => {
+        const trimmed = String(raw ?? '').trim();
+        let nextVal = null;
+        if (trimmed && !/^0+(?:[.,]0+)?$/.test(trimmed)) {
+          nextVal = parsePlaytimeValue(trimmed);
+          if (nextVal === null) {
+            new Notice('Введите число часов, например 12.5');
+            syncPlaytimeUI();
+            return;
+          }
+        }
+        if (nextVal === item.playtime) {
+          syncPlaytimeUI();
+          return;
+        }
+        const prev = item.playtime;
+        item.playtime = nextVal;
+        syncPlaytimeUI();
+        try {
+          const u = await this.index.updatePlaytime(item, nextVal);
+          if (u) item.playtime = u.playtime;
+          syncPlaytimeUI();
+          this.renderMain(true);
+          new Notice(item.playtime ? `Наиграно: ${item.playtime} ч` : 'Время в игре очищено');
+        } catch (err) {
+          item.playtime = prev;
+          syncPlaytimeUI();
+          new Notice(`Не удалось обновить время: ${err?.message || err}`);
+        }
+      };
+      ptInp.addEventListener('change', () => applyPlaytime(ptInp.value));
+      ptInp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          applyPlaytime(ptInp.value);
+          ptInp.blur();
+        }
+      });
+      ptClrBtn.addEventListener('click', () => applyPlaytime(''));
+      syncPlaytimeUI();
+    }
 
     // Finished date
     const cFin = el(ctrl, 'div', 'fgl-ctrl-group');
@@ -5976,16 +6470,19 @@ class FgLibraryView extends ItemView {
       new Notice('В настройках FgLibrary не заданы категории.');
       return;
     }
-    let selectedCat = cats.find((c) => c.typeValue === defaultTypeValue) || cats[0];
-    let mode = selectedCat.contentType === 'manual' ? 'manual' : 'search';
+    let selectedCat = defaultTypeValue ? (cats.find((c) => c.typeValue === defaultTypeValue) || null) : null;
+    let mode = selectedCat?.contentType === 'manual' ? 'manual' : 'search';
     let lastResults = [];
     let lastError = '';
+    let lastQuery = '';
+    let hasSearched = false;
+    let searchSeq = 0;
     let isBusy = false;
 
     const createEmptyDraft = (cat) => ({
       title: '',
       aliases: [],
-      status: pickDefaultStatus(cat.typeValue),
+      status: pickDefaultStatus(cat?.typeValue),
       finishedDate: undefined,
       year: '',
       creators: [],
@@ -6002,7 +6499,7 @@ class FgLibraryView extends ItemView {
       coverCandidates: [],
       gallery: [],
       trailer: '',
-      source: cat.contentType === 'manual' ? 'manual' : '',
+      source: cat?.contentType === 'manual' ? 'manual' : '',
       sourceId: '',
       description: '',
     });
@@ -6012,6 +6509,7 @@ class FgLibraryView extends ItemView {
     this.overlayEl = overlay;
     overlay.addEventListener('click', (e) => {
       if (e.target === overlay) {
+        searchSeq++;
         this.closeOverlay();
         this.renderMain(true);
       }
@@ -6025,7 +6523,10 @@ class FgLibraryView extends ItemView {
     const closeBtn = el(head, 'button', 'fgl-detail-close');
     closeBtn.style.position = 'static';
     setIcon(closeBtn, 'x');
-    closeBtn.addEventListener('click', () => this.closeOverlay());
+    closeBtn.addEventListener('click', () => {
+      searchSeq++;
+      this.closeOverlay();
+    });
 
     const body = el(modal, 'div', 'fgl-add-body');
 
@@ -6035,12 +6536,26 @@ class FgLibraryView extends ItemView {
       // Category pills
       const catBar = el(body, 'div', 'fgl-cat-bar');
       catBar.style.marginBottom = '12px';
+      const allPill = el(catBar, 'button', `fgl-pill ${!selectedCat ? 'is-active' : ''}`, 'Все');
+      allPill.addEventListener('click', () => {
+        selectedCat = null;
+        lastResults = [];
+        lastError = '';
+        hasSearched = false;
+        isBusy = false;
+        searchSeq++;
+        mode = 'search';
+        renderBody();
+      });
       for (const c of cats) {
-        const pill = el(catBar, 'button', `fgl-pill ${c.typeValue === selectedCat.typeValue && c.folder === selectedCat.folder ? 'is-active' : ''}`, c.name);
+        const pill = el(catBar, 'button', `fgl-pill ${selectedCat && c.typeValue === selectedCat.typeValue && c.folder === selectedCat.folder ? 'is-active' : ''}`, c.name);
         pill.addEventListener('click', () => {
           selectedCat = c;
           lastResults = [];
           lastError = '';
+          hasSearched = false;
+          isBusy = false;
+          searchSeq++;
           draft.status = pickDefaultStatus(c.typeValue);
           draft.finishedDate = undefined;
           if (c.contentType === 'manual') mode = 'manual';
@@ -6054,15 +6569,27 @@ class FgLibraryView extends ItemView {
       const searchTab = el(modeRow, 'button', `fgl-nav-btn ${mode === 'search' ? 'is-active' : ''}`, 'Поиск / ссылка');
       const manualTab = el(modeRow, 'button', `fgl-nav-btn ${mode === 'manual' ? 'is-active' : ''}`, 'Ручная форма');
       searchTab.addEventListener('click', () => { mode = 'search'; renderBody(); });
-      manualTab.addEventListener('click', () => { mode = 'manual'; renderBody(); });
+      manualTab.addEventListener('click', () => {
+        if (!selectedCat) {
+          selectedCat = cats[0];
+          draft.status = pickDefaultStatus(selectedCat.typeValue);
+          draft.finishedDate = undefined;
+        }
+        mode = 'manual';
+        renderBody();
+      });
 
       if (mode === 'search') {
         const sRow = el(body, 'div', 'fgl-add-search-row');
         const qInp = el(sRow, 'input', 'fgl-filter-input');
         qInp.style.flex = '1';
-        qInp.placeholder = selectedCat.contentType === 'manual'
-          ? 'Вставьте ссылку (YouTube, статья, сайт)…'
-          : 'Название тайтла или прямая ссылка (Shikimori, Steam, IMDb, OpenLibrary)…';
+        qInp.value = lastQuery;
+        qInp.placeholder = !selectedCat
+          ? 'Поиск по всем категориям или прямая ссылка (Shikimori, Steam, IMDb, OpenLibrary)…'
+          : selectedCat.contentType === 'manual'
+            ? 'Вставьте ссылку (YouTube, статья, сайт)…'
+            : 'Название тайтла или прямая ссылка (Shikimori, Steam, IMDb, OpenLibrary)…';
+        qInp.addEventListener('input', () => { lastQuery = qInp.value; });
         const findBtn = el(sRow, 'button', 'fgl-btn is-primary', isBusy ? 'Поиск…' : 'Найти');
         findBtn.disabled = isBusy;
 
@@ -6071,7 +6598,9 @@ class FgLibraryView extends ItemView {
 
         const doSearch = async () => {
           const raw = qInp.value.trim();
+          lastQuery = qInp.value;
           if (!raw) return;
+          const mySeq = ++searchSeq;
           const urlTarget = detectUrlTarget(raw);
           if (urlTarget) {
             isBusy = true;
@@ -6080,12 +6609,18 @@ class FgLibraryView extends ItemView {
             statusLine.textContent = 'Извлекаю данные по ссылке…';
             try {
               const details = await MetadataProviders.fetchDetails({
-                provider: urlTarget.kind,
+                provider: urlTarget.kind === 'imdb' && selectedCat?.contentType === 'series' ? 'imdb-series' : urlTarget.kind,
                 id: urlTarget.id,
                 url: urlTarget.url,
               });
+              if (mySeq !== searchSeq || !overlay.isConnected) return;
               if (details) {
-                draft = { ...createEmptyDraft(selectedCat), ...details, status: pickDefaultStatus(selectedCat.typeValue) };
+                const targetCat = selectedCat
+                  || cats.find((c) => c.contentType === (details.detectedContentType || urlTarget.contentType))
+                  || cats.find((c) => c.contentType === 'manual')
+                  || cats[0];
+                selectedCat = targetCat;
+                draft = { ...createEmptyDraft(targetCat), ...details, status: pickDefaultStatus(targetCat.typeValue) };
                 if (!draft.url) draft.url = urlTarget.url;
                 mode = 'manual';
                 renderBody();
@@ -6093,14 +6628,16 @@ class FgLibraryView extends ItemView {
               }
               statusLine.textContent = 'Не удалось автоматически загрузить данные по ссылке — заполните вручную.';
             } finally {
-              isBusy = false;
-              findBtn.disabled = false;
-              findBtn.textContent = 'Найти';
+              if (mySeq === searchSeq && overlay.isConnected) {
+                isBusy = false;
+                findBtn.disabled = false;
+                findBtn.textContent = 'Найти';
+              }
             }
             return;
           }
 
-          if (selectedCat.contentType === 'manual') {
+          if (selectedCat?.contentType === 'manual') {
             draft = { ...createEmptyDraft(selectedCat), title: raw };
             mode = 'manual';
             renderBody();
@@ -6110,28 +6647,40 @@ class FgLibraryView extends ItemView {
           isBusy = true;
           findBtn.disabled = true;
           findBtn.textContent = 'Поиск…';
-          statusLine.textContent = '';
+          statusLine.style.color = '';
+          statusLine.textContent = !selectedCat ? 'Ищу по всем категориям…' : '';
           resultsEl.innerHTML = '';
           try {
-            const { results, error } = await MetadataProviders.search(selectedCat.contentType, raw);
+            const { results, error } = selectedCat
+              ? await MetadataProviders.search(selectedCat.contentType, raw)
+              : await MetadataProviders.searchAll(cats, raw);
+            if (mySeq !== searchSeq || !overlay.isConnected) return;
             lastResults = results || [];
             lastError = error || '';
+            hasSearched = true;
           } finally {
-            isBusy = false;
-            findBtn.disabled = false;
-            findBtn.textContent = 'Найти';
+            if (mySeq === searchSeq && overlay.isConnected) {
+              isBusy = false;
+              findBtn.disabled = false;
+              findBtn.textContent = 'Найти';
+            }
           }
           renderResults();
         };
 
         const renderResults = () => {
           resultsEl.innerHTML = '';
-          if (lastError) {
+          if (lastError && !lastResults.length) {
             statusLine.textContent = lastError;
             statusLine.style.color = '#f9a8d4';
+          } else if (lastResults.length) {
+            statusLine.style.color = '';
+            statusLine.textContent = lastError
+              ? `Найдено: ${lastResults.length} (${lastError}). Выберите подходящий вариант:`
+              : `Найдено: ${lastResults.length}. Выберите подходящий вариант:`;
           } else {
             statusLine.style.color = '';
-            statusLine.textContent = lastResults.length ? `Найдено: ${lastResults.length}. Выберите подходящий вариант:` : '';
+            statusLine.textContent = '';
           }
           for (const r of lastResults) {
             const row = el(resultsEl, 'div', 'fgl-add-row');
@@ -6143,7 +6692,11 @@ class FgLibraryView extends ItemView {
               img.addEventListener('error', () => img.remove());
             }
             const info = el(row, 'div', 'fgl-add-row-info');
-            el(info, 'div', 'fgl-add-row-title', r.title);
+            const rowHead = el(info, 'div', 'fgl-add-row-head');
+            el(rowHead, 'div', 'fgl-add-row-title', r.title);
+            if (!selectedCat && r.category?.name) {
+              el(rowHead, 'span', 'fgl-add-row-cat', r.category.name);
+            }
             const metaParts = [r.subtitle, r.year, r.rating ? `★ ${r.rating}` : '', r.extra].filter(Boolean);
             if (metaParts.length) el(info, 'div', 'fgl-add-row-meta', metaParts.join(' · '));
 
@@ -6151,12 +6704,14 @@ class FgLibraryView extends ItemView {
             pickBtn.addEventListener('click', async () => {
               pickBtn.disabled = true;
               pickBtn.textContent = 'Загрузка…';
+              const targetCat = selectedCat || r.category || cats[0];
               try {
                 const details = await MetadataProviders.fetchDetails(r);
+                selectedCat = targetCat;
                 draft = {
-                  ...createEmptyDraft(selectedCat),
+                  ...createEmptyDraft(targetCat),
                   ...(details || { title: r.title, year: r.year, coverUrl: r.coverUrl }),
-                  status: pickDefaultStatus(selectedCat.typeValue),
+                  status: pickDefaultStatus(targetCat.typeValue),
                 };
                 if (!draft.coverUrl && draft.coverCandidates?.length) draft.coverUrl = draft.coverCandidates[0];
                 else if (!draft.coverUrl && r.coverUrl) draft.coverUrl = r.coverUrl;
@@ -6165,13 +6720,14 @@ class FgLibraryView extends ItemView {
               } catch (err) {
                 console.warn('fg-library: fetchDetails failed', err);
                 new Notice('Не удалось загрузить детали — открыта ручная форма.');
-                draft = { ...createEmptyDraft(selectedCat), title: r.title, year: r.year || '', coverUrl: r.coverUrl || '' };
+                selectedCat = targetCat;
+                draft = { ...createEmptyDraft(targetCat), title: r.title, year: r.year || '', coverUrl: r.coverUrl || '' };
                 mode = 'manual';
                 renderBody();
               }
             });
           }
-          if (!lastResults.length && !lastError && qInp.value.trim()) {
+          if (hasSearched && !lastResults.length && !lastError && qInp.value.trim()) {
             const empty = el(resultsEl, 'div', 'fgl-empty', 'Ничего не найдено. Попробуйте другой запрос или заполните карточку вручную.');
             empty.style.padding = '20px';
           }
@@ -6482,6 +7038,284 @@ class FgLibraryView extends ItemView {
           applyBtn.textContent = 'Применить';
         }
       });
+    }
+  }
+
+  // ==================== OVERLAY: UNIVERSE SUB-MODAL ====================
+
+  openUniverseModal(item) {
+    const ov = el(this.rootEl, 'div', 'fgl-overlay fgl-sub-overlay');
+    ov.style.zIndex = '79';
+
+    const close = () => {
+      this.closeDropdown();
+      ov.remove();
+    };
+    ov.addEventListener('click', (e) => {
+      if (e.target === ov) close();
+    });
+
+    const box = el(ov, 'div', 'fgl-add-modal fgl-univ-modal');
+
+    const head = el(box, 'div', 'fgl-add-head');
+    const tw = el(head, 'div');
+    el(tw, 'h2', 'fgl-add-title', 'Вселенная');
+    const subEl = el(tw, 'div', 'fgl-add-sub', '');
+    const closeBtn = el(head, 'button', 'fgl-detail-close');
+    closeBtn.style.position = 'static';
+    setIcon(closeBtn, 'x');
+    closeBtn.addEventListener('click', close);
+
+    const body = el(box, 'div', 'fgl-add-body');
+
+    let shikiUniverseItems = [];
+    let shikiLoading = Boolean(item.shikiRef);
+    let univPickerOpen = false;
+
+    const renderContent = () => {
+      subEl.textContent = item.universe ? `${item.title} · ${item.universe}` : item.title;
+      body.innerHTML = '';
+
+      const bar = el(body, 'div', 'fgl-univ-bar');
+      const ddWrap = el(bar, 'div', 'fgl-univ-dd-wrap');
+      this.createDropdown(ddWrap, {
+        value: item.universe || '',
+        placeholder: 'Выбрать или создать вселенную…',
+        searchable: true,
+        searchPlaceholder: 'Найти или создать…',
+        allowCreate: true,
+        items: this.index.allUniverses.map((u) => ({ value: u.name, label: u.name })),
+        highlightActive: false,
+        className: 'fgl-dd-side',
+        onChange: async (val) => {
+          const next = String(val || '').trim();
+          if (next === (item.universe || '')) return;
+          const u = await this.index.updateUniverse(item, next);
+          if (u) item.universe = u.universe;
+          renderContent();
+          this.renderMain(true);
+          new Notice(item.universe ? `Вселенная: ${item.universe}` : 'Убрано из вселенной');
+        },
+      });
+
+      if (item.universe) {
+        const linkBtn = el(bar, 'button', `fgl-btn${univPickerOpen ? ' is-active' : ''}`, univPickerOpen ? 'Готово' : '+ Связать');
+        linkBtn.type = 'button';
+        linkBtn.addEventListener('click', () => {
+          univPickerOpen = !univPickerOpen;
+          renderContent();
+        });
+
+        const clrBtn = el(bar, 'button', 'fgl-btn', 'Сброс');
+        clrBtn.type = 'button';
+        clrBtn.addEventListener('click', async () => {
+          const u = await this.index.updateUniverse(item, '');
+          if (u) item.universe = u.universe;
+          univPickerOpen = false;
+          renderContent();
+          this.renderMain(true);
+          new Notice('Убрано из вселенной');
+        });
+      }
+
+      if (item.universe && univPickerOpen) {
+        const picker = el(body, 'div', 'fgl-picker-panel');
+        const inp = el(picker, 'input', 'fgl-filter-input');
+        inp.style.width = '100%';
+        inp.placeholder = `Добавить тайтл во вселенную «${item.universe}» — начните вводить…`;
+        const res = el(picker, 'div', 'fgl-picker-results');
+        inp.addEventListener('input', () => {
+          res.innerHTML = '';
+          const q = inp.value.trim().toLowerCase();
+          if (q.length < 2) return;
+          const needle = item.universe.toLowerCase();
+          const found = this.index.items
+            .filter((i) => i.searchText.includes(q) && (!i.universe || i.universe.toLowerCase() !== needle))
+            .slice(0, 10);
+          for (const it of found) {
+            const row = el(res, 'div', 'fgl-picker-row');
+            el(row, 'span', '', it.title).style.fontWeight = '600';
+            el(row, 'span', 'fgl-section-count', `${it.category.name}${it.year ? ' · ' + it.year : ''}`);
+            const addBtn = el(row, 'button', 'fgl-btn is-primary', '+ Добавить');
+            addBtn.type = 'button';
+            addBtn.style.marginLeft = 'auto';
+            addBtn.addEventListener('click', async () => {
+              await this.index.updateUniverse(it, item.universe);
+              renderContent();
+              this.renderMain(true);
+              new Notice(`Добавлено во вселенную «${item.universe}»`);
+            });
+          }
+        });
+        setTimeout(() => inp.focus(), 20);
+      }
+
+      const manualItems = item.universe ? this.index.getUniverseItems(item.universe) : [];
+      const entries = mergeUniverseEntries(item, manualItems, shikiUniverseItems, this.index.byShikiKey);
+      const localCount = entries.filter((e) => e.localItem).length;
+      const missingCount = entries.length - localCount;
+
+      const statusLine = el(body, 'div', 'fgl-add-status');
+      if (shikiLoading) {
+        statusLine.textContent = 'Загружаю связанные тайтлы из Shikimori…';
+      } else if (entries.length) {
+        statusLine.textContent = missingCount > 0
+          ? `В библиотеке ${localCount} из ${entries.length}`
+          : `Связанных тайтлов: ${entries.length}`;
+      }
+
+      if (item.universe || entries.length >= 2) {
+        const groups = groupUniverseEntries(entries, item.category?.name || '', this.index.categories);
+        for (const group of groups) {
+          const gWrap = el(body, 'div', 'fgl-univ-group');
+          const gHead = el(gWrap, 'div', 'fgl-univ-group-head');
+          el(gHead, 'h4', 'fgl-univ-group-title', group.label);
+          const gLocal = group.items.filter((e) => e.localItem).length;
+          const gMissing = group.items.length - gLocal;
+          el(
+            gHead,
+            'span',
+            'fgl-section-count',
+            gMissing > 0 ? `в библиотеке ${gLocal} из ${group.items.length}` : String(group.items.length)
+          );
+
+          const gridEl = el(gWrap, 'div', 'fgl-univ-grid');
+          for (const entry of group.items) {
+            const cardCls = [
+              'fgl-card',
+              entry.isCurrent ? 'is-current' : '',
+              !entry.localItem ? 'is-missing' : '',
+            ].filter(Boolean).join(' ');
+            const card = el(gridEl, 'div', cardCls);
+            if (entry.localItem && !entry.isCurrent) {
+              card.addEventListener('click', () => this.openDetail(entry.localItem));
+            }
+
+            const poster = el(card, 'div', 'fgl-card-poster');
+            renderCoverBox(
+              poster,
+              entry.localItem || {
+                coverUrl: entry.coverUrl,
+                coverFallbacks: [],
+                title: entry.title,
+                category: { name: entry.categoryLabel },
+              }
+            );
+
+            const top = el(poster, 'div', 'fgl-card-top-badges');
+            if (entry.localItem) {
+              if (entry.localItem.myRating !== null) {
+                el(top, 'div', 'fgl-rating-badge is-mine', `★ ${entry.localItem.myRating}`);
+              } else if (entry.localItem.externalRatingDisplay) {
+                el(top, 'div', 'fgl-rating-badge is-ext', `★ ${entry.localItem.externalRatingDisplay}`);
+              } else {
+                el(top, 'div');
+              }
+              const topRight = el(top, 'div', 'fgl-card-top-right');
+              if (entry.isCurrent) {
+                el(topRight, 'div', 'fgl-univ-cur', 'Открыто');
+              } else {
+                if (entry.localItem.favorite) {
+                  el(topRight, 'div', 'fgl-fav-dot', '♥');
+                }
+                if (item.universe && entry.localItem.universe && entry.localItem.universe.toLowerCase() === item.universe.toLowerCase()) {
+                  const unlinkBtn = el(topRight, 'button', 'fgl-univ-card-unlink', '×');
+                  unlinkBtn.type = 'button';
+                  unlinkBtn.title = 'Убрать из вселенной';
+                  unlinkBtn.addEventListener('click', async (e) => {
+                    e.stopPropagation();
+                    await this.index.updateUniverse(entry.localItem, '');
+                    renderContent();
+                    this.renderMain(true);
+                    new Notice(`Убрано из вселенной: ${entry.localItem.title}`);
+                  });
+                }
+              }
+            } else {
+              el(top, 'div', 'fgl-univ-missing-pill', 'Нет в базе');
+            }
+
+            const bottom = el(poster, 'div', 'fgl-card-bottom-bar');
+            if (entry.localItem) {
+              if (entry.localItem.status) {
+                el(bottom, 'span', `fgl-status-chip is-${entry.localItem.statusGroup}`, entry.localItem.status);
+              }
+              if (supportsProgress(entry.localItem.category) && entry.localItem.progress?.raw) {
+                el(bottom, 'span', 'fgl-prog-chip', entry.localItem.progress.raw);
+              }
+            } else if (entry.shiki) {
+              const sn = entry.shiki;
+              const addBtn = el(bottom, 'button', 'fgl-btn is-primary fgl-univ-add', '+ Добавить');
+              addBtn.type = 'button';
+              addBtn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                addBtn.disabled = true;
+                addBtn.textContent = 'Добавляю…';
+                try {
+                  const targetType = sn.kind === 'manga' ? 'comic' : 'anime';
+                  const targetCat = this.index.categories.find((c) => c.contentType === targetType) || this.index.categories[0];
+                  const det = await MetadataProviders.fetchDetails({
+                    provider: sn.kind === 'manga' ? 'shikimori-manga' : 'shikimori-anime',
+                    id: sn.id,
+                  });
+                  const draftData = {
+                    title: sn.title,
+                    year: sn.year || '',
+                    coverUrl: sn.coverUrl || '',
+                    url: sn.url || '',
+                    projectLinks: sn.url ? [sn.url] : [],
+                    ...(det || {}),
+                    status: pickDefaultStatus(targetCat.typeValue),
+                    universe: item.universe || '',
+                  };
+                  if (!draftData.coverUrl && draftData.coverCandidates?.length) draftData.coverUrl = draftData.coverCandidates[0];
+                  const created = await this.index.createTitleNote(targetCat, draftData);
+                  new Notice(`Добавлено: ${created.title}`);
+                  if (ov.isConnected) renderContent();
+                  this.renderMain(true);
+                } catch (err) {
+                  console.warn('fg-library: add universe entry failed', err);
+                  new Notice(`Не удалось добавить: ${err?.message || err}`);
+                  addBtn.disabled = false;
+                  addBtn.textContent = '+ Добавить';
+                }
+              });
+            }
+
+            const titleEl = el(card, 'div', 'fgl-card-title', entry.title);
+            titleEl.title = entry.title;
+            const fmt = entry.format && entry.format.toLowerCase() !== String(entry.categoryLabel || '').toLowerCase()
+              ? entry.format
+              : '';
+            const metaParts = [fmt || entry.relation, entry.year].filter(Boolean);
+            if (metaParts.length) {
+              const metaEl = el(card, 'div', 'fgl-univ-card-meta', metaParts.join(' · '));
+              const tipParts = [entry.categoryLabel, fmt, entry.year, entry.relation].filter(Boolean);
+              metaEl.title = tipParts.join(' · ');
+            }
+          }
+        }
+      } else if (!shikiLoading) {
+        const empty = el(body, 'div', 'fgl-empty', 'Связанных тайтлов пока нет. Выберите или создайте «Вселенную» выше, чтобы объединить сезоны, фильмы, книги или игры.');
+        empty.style.padding = '24px';
+      }
+    };
+
+    renderContent();
+
+    if (item.shikiRef) {
+      MetadataProviders.fetchShikimoriUniverse(item.shikiRef.kind, item.shikiRef.id)
+        .then((res) => {
+          if (!ov.isConnected) return;
+          shikiLoading = false;
+          if (res?.items?.length) shikiUniverseItems = res.items;
+          renderContent();
+        })
+        .catch(() => {
+          if (!ov.isConnected) return;
+          shikiLoading = false;
+          renderContent();
+        });
     }
   }
 
@@ -8906,7 +9740,7 @@ class FgLibraryPlugin extends Plugin {
       name: 'Добавить тайтл в медиатеку',
       callback: async () => {
         const view = await this.activateView();
-        if (view) view.openAddModal(view.filters.cat);
+        if (view) view.openAddModal();
       },
     });
 
@@ -9003,6 +9837,11 @@ FgLibraryPlugin._helpers = {
   applyStatusTransitionToFm,
   stripBbcodeAndHtml,
   detectUrlTarget,
+  extractShikimoriRef,
+  mergeUniverseEntries,
+  groupUniverseEntries,
+  parsePlaytimeValue,
+  parsePlaytimeHours,
   safeYear,
   pickDefaultStatus,
   detectImageExtension,
@@ -9010,6 +9849,7 @@ FgLibraryPlugin._helpers = {
   formatDescriptionCallout,
   upsertDescriptionInBody,
   applyMetadataMergeToFm,
+  scoreSearchMatch,
   MetadataProviders,
   urlHost,
   linksOfFm,
